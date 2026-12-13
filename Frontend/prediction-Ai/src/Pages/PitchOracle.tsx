@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-const API = import.meta.env.VITE_ORACLE_API ?? "http://localhost:8000";
+const API = import.meta.env.VITE_ORACLE_API ?? "http://localhost:8000";            // PitchOracle AI service
+const NODE_API = import.meta.env.VITE_API_URL ?? "https://pitchoracle-ai.onrender.com"; // your Node/Mongo server
 
 type Team = { name: string; league: string };
 type Probs = { H: number; D: number; A: number };
@@ -19,12 +20,21 @@ type Analysis = {
   elo: { home: number; away: number };
 };
 type Leg = Market & { fixture: string; home: string; away: string };
-type Slip = { name: string; description: string; legs: Leg[]; combined_prob: number; combined_fair_odds: number };
+type Slip = {
+  name: string;
+  description: string;
+  legs: Leg[];
+  combined_prob: number;
+  combined_fair_odds: number;
+  target_odds?: number;
+};
 type MatchRow = {
   id: number;
   competition: string;
   kickoff: string;
   status: string;
+  minute: string | null;
+  minute_estimated: boolean;
   score: { home: number | null; away: number | null };
   home_api: string;
   away_api: string;
@@ -52,11 +62,19 @@ type DatasetSummary = {
   with_corners?: number;
 };
 type DatasetRow = Record<string, string | number | null>;
-type Pair = { home: string; away: string };
+type Pair = { home: string; away: string; kickoff?: string; league?: string; sample?: boolean };
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 const pairKey = (p: Pair) => `${p.home}|${p.away}`;
 const legKey = (l: Leg) => `${l.home}|${l.away}|${l.code}`;
+
+/** "2026/27" for a kick-off in December 2026, "2025/26" for May 2026 */
+const seasonFor = (iso: string) => {
+  const d = new Date(iso);
+  const y = d.getFullYear();
+  const start = d.getMonth() >= 6 ? y : y - 1;
+  return `${start}/${String(start + 1).slice(2)}`;
+};
 
 const todayStr = () => {
   const d = new Date();
@@ -96,7 +114,7 @@ function legResult(code: string, h: number, a: number): "won" | "lost" | "n/a" {
 
 function statusText(m: MatchRow): string {
   switch (m.status) {
-    case "IN_PLAY": return "LIVE";
+    case "IN_PLAY": return m.minute ? `LIVE ${m.minute_estimated ? "~" : ""}${m.minute}` : "LIVE";
     case "PAUSED": return "Half-time";
     case "FINISHED": return "Full time";
     case "SCHEDULED":
@@ -137,12 +155,20 @@ export default function PitchOracle() {
   const [mySlip, setMySlip] = useState<Leg[]>([]);
   const [odds, setOdds] = useState<Record<string, string>>({});
   const [stake, setStake] = useState("100");
+  const [targetOdds, setTargetOdds] = useState("80");
+  const [megaGames, setMegaGames] = useState("8");
+  const [manualTime, setManualTime] = useState("15:00");
+  const [publishNow, setPublishNow] = useState(true);
+  const [publishing, setPublishing] = useState(false);
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [dsOpen, setDsOpen] = useState(false);
   const [dsSummary, setDsSummary] = useState<DatasetSummary | null>(null);
   const [dsLeague, setDsLeague] = useState("");
   const [dsRows, setDsRows] = useState<DatasetRow[]>([]);
+
+  const teamLeague = useMemo(() => Object.fromEntries(teams.map((t) => [t.name, t.league])), [teams]);
 
   const groups = useMemo(() => {
     const g: Record<string, Team[]> = {};
@@ -201,7 +227,10 @@ export default function PitchOracle() {
     setError("");
     if (!mHome || !mAway) return setError("Choose both teams.");
     if (mHome === mAway) return setError("Choose two different teams.");
-    if (!isSelected({ home: mHome, away: mAway })) setSelected((l) => [...l, { home: mHome, away: mAway }]);
+    if (!isSelected({ home: mHome, away: mAway })) {
+      const kickoff = new Date(`${date}T${manualTime}`).toISOString();
+      setSelected((l) => [...l, { home: mHome, away: mAway, kickoff, league: teamLeague[mHome] }]);
+    }
     setMHome("");
     setMAway("");
   };
@@ -210,7 +239,7 @@ export default function PitchOracle() {
     setError("");
     try {
       const r = await request<{ fixtures: Pair[] }>("/sample-fixtures?n=10");
-      setSelected(r.fixtures);
+      setSelected(r.fixtures.map((f) => ({ ...f, sample: true })));
     } catch (e) {
       setError((e as Error).message);
     }
@@ -221,7 +250,9 @@ export default function PitchOracle() {
     setBusy(true);
     try {
       const r = await request<{ fixtures: Analysis[]; slips: Slip[]; slips_note: string | null }>("/analyze", {
-        fixtures: selected,
+        fixtures: selected.map((s) => ({ home: s.home, away: s.away })),
+        target_odds: Number(targetOdds) > 1 ? Number(targetOdds) : 80,
+        mega_games: Math.max(3, Math.round(Number(megaGames)) || 8),
       });
       setAnalysis(r.fixtures);
       setSlips(r.slips);
@@ -230,6 +261,69 @@ export default function PitchOracle() {
       setError((e as Error).message);
     } finally {
       setBusy(false);
+    }
+  };
+
+  // ---------- publish to the Home page (Node/Mongo server) ----------
+  const publish = async () => {
+    setError("");
+    setNotice("");
+    setPublishing(true);
+    try {
+      const token = localStorage.getItem("token") ?? "";
+      let existing: { home?: { name?: string }; away?: { name?: string }; kickoff?: string }[] = [];
+      try {
+        const r = await fetch(`${NODE_API}/api/matches?published=true&upcoming=true`);
+        if (r.ok) {
+          const d = await r.json();
+          existing = Array.isArray(d) ? d : d.matches ?? [];
+        }
+      } catch {
+        /* if this check fails we still try to publish */
+      }
+
+      let ok = 0, skipped = 0, failed = 0, samples = 0;
+      for (const a of analysis) {
+        const pair = selected.find((s) => s.home === a.home && s.away === a.away);
+        if (pair?.sample) { samples++; continue; }          // random test pairings are never published
+        if (!pair?.kickoff) { failed++; continue; }
+        const day = pair.kickoff.slice(0, 10);
+        if (existing.some((e) => e.home?.name === a.home && e.away?.name === a.away && e.kickoff?.slice(0, 10) === day)) {
+          skipped++;
+          continue;
+        }
+        const payload = {
+          league: teamLeague[a.home] ?? pair.league ?? "Football",
+          season: seasonFor(pair.kickoff),
+          kickoff: pair.kickoff,
+          home: { name: a.home, absences: [] },
+          away: { name: a.away, absences: [] },
+          prediction: {
+            homeWin: a.probs.H,
+            draw: a.probs.D,
+            awayWin: a.probs.A,
+            isValuePick: false,
+            modelVersion: "PitchOracle v2",
+            generatedAt: new Date(),
+          },
+          isPublished: publishNow,
+        };
+        const res = await fetch(`${NODE_API}/api/matches`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 401 || res.status === 403) throw new Error("Your session has expired or you are not an admin. Log in again.");
+        if (res.ok) ok++; else failed++;
+      }
+      setNotice(
+        `${publishNow ? "Published" : "Saved as draft"}: ${ok}. Already on the Home page: ${skipped}. Failed: ${failed}.` +
+          (samples ? ` ${samples} sample fixture(s) were not published because they are not real matches.` : "")
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setPublishing(false);
     }
   };
 
@@ -318,7 +412,7 @@ export default function PitchOracle() {
           <p className="po-muted">No matches found for this date in the leagues the model knows.</p>
         )}
         {matches.map((m) => {
-          const pair = m.home && m.away ? { home: m.home, away: m.away } : null;
+          const pair: Pair | null = m.home && m.away ? { home: m.home, away: m.away, kickoff: m.kickoff, league: m.competition } : null;
           const hasScore = m.score.home !== null && m.score.away !== null;
           return (
             <label key={m.id} className={`po-match ${m.analyzable ? "" : "po-match-off"}`}>
@@ -363,6 +457,7 @@ export default function PitchOracle() {
               </optgroup>
             ))}
           </select>
+          <input className="po-select po-time" type="time" value={manualTime} onChange={(e) => setManualTime(e.target.value)} title="Kick-off time for fixtures you add by hand" />
           <button className="po-btn po-btn-ghost" onClick={addManual}>Add fixture</button>
           <button className="po-btn po-btn-ghost" onClick={() => void loadSample()}>Load 10 sample fixtures</button>
         </div>
@@ -375,6 +470,12 @@ export default function PitchOracle() {
           ))}
         </div>
         <div className="po-row">
+          <label className="po-check">Best slip games
+            <input className="po-select po-num" inputMode="numeric" value={megaGames} onChange={(e) => setMegaGames(e.target.value)} />
+          </label>
+          <label className="po-check">Target odds
+            <input className="po-select po-num" inputMode="decimal" value={targetOdds} onChange={(e) => setTargetOdds(e.target.value)} />
+          </label>
           <button className="po-btn" onClick={() => void analyze()} disabled={busy || selected.length === 0}>
             {busy ? "Analysing…" : "Analyse selected matches"}
           </button>
@@ -425,19 +526,49 @@ export default function PitchOracle() {
         </section>
       )}
 
+      {/* Publish */}
+      {analysis.length > 0 && (
+        <section className="po-card">
+          <h2>Publish to the Home page</h2>
+          <p className="po-muted">
+            Sends each analysed match with its win, draw and away probabilities to your Home page. Real fixtures only:
+            sample fixtures are skipped, and games already published are not duplicated.
+          </p>
+          <div className="po-row">
+            <label className="po-check">
+              <input type="checkbox" checked={publishNow} onChange={(e) => setPublishNow(e.target.checked)} />
+              Publish now (untick to save as drafts)
+            </label>
+            <button className="po-btn" onClick={() => void publish()} disabled={publishing}>
+              {publishing ? "Publishing…" : `Publish ${analysis.length} games`}
+            </button>
+          </div>
+          {notice && <div className="po-notice">{notice}</div>}
+        </section>
+      )}
+
       {/* 4. AI slips */}
       {(slips.length > 0 || slipsNote) && (
         <section className="po-slips">
           {slipsNote && <div className="po-error">{slipsNote}</div>}
           {slips.map((s) => (
-            <div key={s.name} className="po-card">
+            <div key={s.name} className={`po-card ${s.target_odds ? "po-card-best" : ""}`}>
               <h2>{s.name}</h2>
               <p className="po-muted">{s.description}</p>
               {s.legs.map(renderLeg)}
               <div className="po-total">
-                <span>All legs win: <strong>{pct(s.combined_prob)}</strong></span>
-                <span>Fair odds: <strong>{s.combined_fair_odds}</strong></span>
+                <span>
+                  All legs win: <strong>{s.combined_prob < 0.1 ? `${(s.combined_prob * 100).toFixed(1)}%` : pct(s.combined_prob)}</strong>
+                  {s.combined_prob < 0.1 && ` (about 1 in ${Math.round(1 / s.combined_prob)})`}
+                </span>
+                <span>Model odds: <strong>{s.combined_fair_odds}</strong></span>
               </div>
+              {s.target_odds && (
+                <p className="po-muted">
+                  A long accumulator pays big because it rarely wins. Bookmaker prices will differ from these model odds, so
+                  enter the real odds in the calculator before you decide.
+                </p>
+              )}
               <button className="po-btn po-btn-ghost" onClick={() => setMySlip(s.legs)}>Use in calculator</button>
             </div>
           ))}
@@ -529,7 +660,7 @@ export default function PitchOracle() {
             </table>
           </div>
           <p className="po-muted">
-            A market is only worth trusting where its log loss is lower than the baseline (shown in blue).
+            A market is only worth trusting where its log loss is lower than the baseline (shown green).
           </p>
         </section>
       )}

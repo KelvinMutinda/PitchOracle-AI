@@ -1,11 +1,12 @@
 """PitchOracle AI API.  Run:  uvicorn api:app --reload --port 8000"""
 import difflib
+import math
 import os
 import random
 import re
 import time
 import unicodedata
-from datetime import date as date_cls, datetime, timedelta
+from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -49,6 +50,8 @@ class Fixture(BaseModel):
 
 class AnalyzeRequest(BaseModel):
     fixtures: list[Fixture]
+    target_odds: float = 80.0      # combined odds the "best slip" should reach
+    mega_games: int = 8            # how many games the "best slip" should contain
 
 
 # ───────────────────────── team-name matching (live feed -> model names) ─────────────────────────
@@ -138,6 +141,28 @@ def fetch_fd(day: date_cls) -> list:
     return matches
 
 
+def minute_label(m: dict, kickoff: datetime):
+    """Match clock for the live badge. Uses the feed's minute when it sends one, otherwise estimates it
+    from the kick-off time (estimated=True). Returns (label or None, estimated)."""
+    status = m.get("status")
+    if status == "PAUSED":
+        return "HT", False
+    if status != "IN_PLAY":
+        return None, False
+    if isinstance(m.get("minute"), int):
+        extra = m.get("injuryTime")
+        return (f"{m['minute']}+{extra}'" if extra else f"{m['minute']}'"), False
+    elapsed = (datetime.now(timezone.utc) - kickoff).total_seconds() / 60
+    if elapsed < 0:
+        return None, True
+    if elapsed <= 45:
+        return f"{max(1, int(elapsed))}'", True
+    if elapsed <= 63:                                        # first-half stoppage time / half-time break
+        return "45+'", True
+    minute = 45 + int(elapsed - 63)
+    return (f"{minute}'" if minute <= 90 else "90+'"), True
+
+
 # ───────────────────────── predictions ─────────────────────────
 def prob_yes(name: str, x):
     m = MODELS.get(name)
@@ -218,7 +243,61 @@ def make_slip(name: str, description: str, preds: list, picks: list) -> dict:
             "combined_prob": combined, "combined_fair_odds": round(1 / combined, 2)}
 
 
-def build_slips(preds: list):
+def build_mega(preds: list, bankers: list, target: float, n: int):
+    """The 'best slip': n games (the 2 bankers + n-2 more) whose model odds multiply to about `target`.
+    Legs are chosen one market per game, then swapped around until the total is as close to the target as possible."""
+    if len(preds) < n or n < 3:
+        return None
+    min_prob = 0.45
+    odds = lambda m: 1 / m["prob"]
+    banker_idx = {i for i, _ in bankers}
+    chosen = {i: m for i, m in bankers}
+    rest = [i for i in range(len(preds)) if i not in banker_idx]
+    base = float(np.prod([odds(m) for m in chosen.values()]))
+    per_leg = (target / base) ** (1 / (n - len(chosen))) if target > base else 1.2
+
+    nearest = {}
+    for i in rest:
+        ms = [m for m in preds[i]["markets"] if m["prob"] >= min_prob]
+        if ms:
+            nearest[i] = min(ms, key=lambda m: abs(math.log(odds(m)) - math.log(per_leg)))
+    for i in sorted(nearest, key=lambda i: abs(math.log(odds(nearest[i])) - math.log(per_leg)))[: n - len(chosen)]:
+        chosen[i] = nearest[i]
+    if len(chosen) < n:
+        return None
+
+    def gap(ch):
+        return abs(math.log(float(np.prod([odds(m) for m in ch.values()])) / target))
+
+    for _ in range(40):                                       # fine-tune the total towards the target
+        best, best_gap = None, gap(chosen)
+        for i in [k for k in chosen if k not in banker_idx]:
+            for m in preds[i]["markets"]:                     # change the market for the same game
+                if m["prob"] >= min_prob and m is not chosen[i]:
+                    trial = {**chosen, i: m}
+                    if gap(trial) < best_gap - 1e-9:
+                        best, best_gap = trial, gap(trial)
+            for j in rest:                                    # or swap in a game that is not used yet
+                if j in chosen:
+                    continue
+                for m in preds[j]["markets"]:
+                    if m["prob"] >= min_prob:
+                        trial = {k: v for k, v in chosen.items() if k != i}
+                        trial[j] = m
+                        if gap(trial) < best_gap - 1e-9:
+                            best, best_gap = trial, gap(trial)
+        if best is None:
+            break
+        chosen = best
+
+    slip = make_slip(f"Best slip: {n} games, about {target:g} odds",
+                     "The 2 bankers plus the legs that bring the model's total odds closest to your target.",
+                     preds, list(chosen.items()))
+    slip["target_odds"] = target
+    return slip
+
+
+def build_slips(preds: list, target: float = 80.0, mega_games: int = 8):
     """Every slip has 3+ legs and always contains the day's two highest-probability picks (the 'bankers')."""
     if len(preds) < 5:
         return [], "Select at least 5 fixtures (10 teams) to build slips."
@@ -239,7 +318,13 @@ def build_slips(preds: list):
         make_slip("Slip C: Goals and corners", "The 2 bankers plus the 3 best goals or corners picks.",
                   preds, bankers + more(goals, 3)),
     ]
-    return [s for s in slips if len(s["legs"]) >= 3], None
+    note = None
+    mega = build_mega(preds, bankers, target, mega_games)
+    if mega:
+        slips.insert(0, mega)
+    else:
+        note = f"Select at least {mega_games} fixtures to get the {mega_games}-game best slip."
+    return [s for s in slips if len(s["legs"]) >= 3], note
 
 
 # ───────────────────────── endpoints ─────────────────────────
@@ -274,9 +359,11 @@ def matches(date: str | None = None):
         full = (m.get("score") or {}).get("fullTime") or {}
         home_api, away_api = m["homeTeam"]["name"], m["awayTeam"]["name"]
         home, away = resolve_team(home_api), resolve_team(away_api)
+        minute, estimated = minute_label(m, kickoff)
         rows.append({
             "id": m["id"], "competition": m["competition"]["name"], "kickoff": m["utcDate"],
-            "status": m["status"], "score": {"home": full.get("home"), "away": full.get("away")},
+            "status": m["status"], "minute": minute, "minute_estimated": estimated,
+            "score": {"home": full.get("home"), "away": full.get("away")},
             "home_api": home_api, "away_api": away_api, "home": home, "away": away,
             "analyzable": bool(home and away),
         })
@@ -298,7 +385,7 @@ def analyze(req: AnalyzeRequest):
         if (f.home, f.away) not in seen:
             seen.add((f.home, f.away))
             preds.append(predict_one(f.home, f.away))
-    slips, note = build_slips(preds)
+    slips, note = build_slips(preds, req.target_odds, req.mega_games)
     return {"fixtures": preds, "slips": slips, "slips_note": note}
 
 

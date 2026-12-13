@@ -1,76 +1,24 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
-import { API_URL, formatKickoff, outcomeLabel, pct, type Match } from "../Pages/match";
+import { useMemo, useState } from "react";
+import {
+  GameCard,
+  Section,
+  actualOutcome,
+  isCorrect,
+  isLiveNow,
+  useLiveScores,
+  useMatches,
+} from "../Pages/gameUi";
 
 type View = "predictions" | "results";
 type DayFilter = "today" | "tomorrow" | "upcoming";
 type ResultFilter = "all" | "correct" | "missed";
-type Outcome = "home" | "draw" | "away";
 
 const isSameDay = (a: Date, b: Date) => a.toDateString() === b.toDateString();
 
-/** "Arsenal" -> "ARS", "Real Madrid" -> "RM" */
-const initials = (name = "") => {
-  const words = name.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return "?";
-  return (words.length === 1 ? words[0].slice(0, 3) : words[0][0] + words[1][0]).toUpperCase();
-};
-
-const shortDate = (iso: string) =>
-  new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
-
-/** What really happened, from the saved score. Null until a result is entered. */
-const actualOutcome = (m: Match): Outcome | null => {
-  const h = m.result?.homeGoals;
-  const a = m.result?.awayGoals;
-  if (typeof h !== "number" || typeof a !== "number") return null;
-  return h > a ? "home" : h < a ? "away" : "draw";
-};
-
-/** true / false once settled, null when we cannot tell. */
-const isCorrect = (m: Match): boolean | null => {
-  if (typeof m.predictionCorrect === "boolean") return m.predictionCorrect;
-  const actual = actualOutcome(m);
-  const picked = m.prediction?.predictedOutcome as Outcome | undefined;
-  return actual && picked ? actual === picked : null;
-};
-
-/* ------------------------------------------------------------------ */
-/* Data                                                                */
-/* ------------------------------------------------------------------ */
-function useMatches(query: string) {
-  const [items, setItems] = useState<Match[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const res = await fetch(`${API_URL}/api/matches?${query}`);
-      if (!res.ok) throw new Error();
-      const data = await res.json();
-      setItems(Array.isArray(data) ? data : data.matches ?? []);
-    } catch {
-      setError("This could not be loaded. Check your connection and try again.");
-    } finally {
-      setLoading(false);
-    }
-  }, [query]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  return { items, loading, error, reload: load };
-}
-
-/* ------------------------------------------------------------------ */
-/* Page                                                                */
-/* ------------------------------------------------------------------ */
 function HomePage() {
   const upcoming = useMatches("published=true&upcoming=true");
   const finishedRaw = useMatches("published=true&status=finished");
+  const { liveFor, updatedAt, available } = useLiveScores();
 
   const [view, setView] = useState<View>("predictions");
   const [day, setDay] = useState<DayFilter>("upcoming");
@@ -89,17 +37,26 @@ function HomePage() {
     [upcoming.items, finished],
   );
 
+  const liveNow = useMemo(
+    () =>
+      upcoming.items.filter(
+        (m) => isLiveNow(m, liveFor(m.home.name, m.away.name)) && (league === "all" || m.league === league),
+      ),
+    [upcoming.items, liveFor, league],
+  );
+
   const stats = useMemo(() => {
     const settled = finished.filter((m) => isCorrect(m) !== null);
     const correct = settled.filter((m) => isCorrect(m)).length;
     return {
+      live: upcoming.items.filter((m) => isLiveNow(m, liveFor(m.home.name, m.away.name))).length,
       upcoming: upcoming.items.length,
       value: upcoming.items.filter((m) => m.prediction?.isValuePick).length,
       settled: settled.length,
       correct,
       accuracy: settled.length ? Math.round((correct / settled.length) * 100) : null,
     };
-  }, [upcoming.items, finished]);
+  }, [upcoming.items, finished, liveFor]);
 
   const visibleUpcoming = useMemo(() => {
     const today = new Date();
@@ -108,6 +65,7 @@ function HomePage() {
 
     return upcoming.items
       .filter((m) => {
+        if (isLiveNow(m, liveFor(m.home.name, m.away.name))) return false; // shown in the Live now group
         const k = new Date(m.kickoff);
         if (day === "today" && !isSameDay(k, today)) return false;
         if (day === "tomorrow" && !isSameDay(k, tomorrow)) return false;
@@ -116,7 +74,7 @@ function HomePage() {
         return true;
       })
       .sort((a, b) => new Date(a.kickoff).getTime() - new Date(b.kickoff).getTime());
-  }, [upcoming.items, day, league, valueOnly]);
+  }, [upcoming.items, day, league, valueOnly, liveFor]);
 
   const visibleResults = useMemo(
     () =>
@@ -131,17 +89,6 @@ function HomePage() {
     [finished, league, resultFilter],
   );
 
-  // Most recent ten settled matches, oldest first, for the form strip.
-  const form = useMemo(
-    () =>
-      finished
-        .filter((m) => isCorrect(m) !== null)
-        .sort((a, b) => new Date(b.kickoff).getTime() - new Date(a.kickoff).getTime())
-        .slice(0, 10)
-        .reverse(),
-    [finished],
-  );
-
   const dayLabels: Record<DayFilter, string> = { today: "Today", tomorrow: "Tomorrow", upcoming: "All upcoming" };
   const resultLabels: Record<ResultFilter, string> = { all: "All results", correct: "Correct", missed: "Missed" };
 
@@ -151,8 +98,8 @@ function HomePage() {
         <div className="hp-intro">
           <h1 className="hp-title">Match predictions</h1>
           <p className="hp-subtitle">
-            Win, draw and loss probabilities from team form, lineup strength and injury news, compared with
-            bookmaker odds.
+            Win, draw and loss probabilities from team strength, form, goals and head-to-head, with live scores as the
+            games are played.
           </p>
         </div>
 
@@ -181,8 +128,12 @@ function HomePage() {
 
       <section className="hp-stats" aria-label="Summary">
         <div className="hp-stat">
+          <span className="hp-stat-value">{stats.live}</span>
+          <span className="hp-stat-label">Live now</span>
+        </div>
+        <div className="hp-stat">
           <span className="hp-stat-value">{stats.upcoming}</span>
-          <span className="hp-stat-label">Upcoming matches</span>
+          <span className="hp-stat-label">Games on the board</span>
         </div>
         <div className="hp-stat">
           <span className="hp-stat-value">{stats.value}</span>
@@ -194,10 +145,6 @@ function HomePage() {
             Accuracy{stats.settled > 0 ? ` (${stats.correct} of ${stats.settled})` : ""}
           </span>
         </button>
-        <div className="hp-stat">
-          <span className="hp-stat-value">{stats.settled}</span>
-          <span className="hp-stat-label">Matches settled</span>
-        </div>
       </section>
 
       <div className="hp-toolbar">
@@ -252,246 +199,71 @@ function HomePage() {
       </div>
 
       {view === "predictions" ? (
-        <Section
-          loading={upcoming.loading}
-          error={upcoming.error}
-          onRetry={upcoming.reload}
-          empty={visibleUpcoming.length === 0}
-          emptyText="No predictions match these filters. Try another day or league."
-        >
-          <ul className="hp-list">
-            {visibleUpcoming.map((m) => (
-              <li key={m._id}>
-                <MatchCard match={m} />
-              </li>
-            ))}
-          </ul>
-        </Section>
-      ) : (
         <>
-          {form.length > 0 && (
-            <div className="rs-form" aria-label="Last settled predictions">
-              <span className="rs-form-label">Recent form</span>
-              <span className="rs-form-dots">
-                {form.map((m) => (
-                  <i
-                    key={m._id}
-                    className={isCorrect(m) ? "rs-dot is-correct" : "rs-dot is-missed"}
-                    title={`${m.home.name} ${m.result?.homeGoals}–${m.result?.awayGoals} ${m.away.name}: ${
-                      isCorrect(m) ? "correct" : "missed"
-                    }`}
-                  />
+          <p className="gm-note">
+            {available
+              ? `Live scores${updatedAt ? ` updated ${updatedAt.toLocaleTimeString()}` : ""}. They refresh by themselves and can lag the real match by a few minutes.`
+              : "Live scores are not available right now. Predictions still show."}
+          </p>
+
+          {liveNow.length > 0 && (
+            <>
+              <h2 className="gm-heading">
+                <i className="gm-pulse" aria-hidden="true" /> Live now
+              </h2>
+              <ul className="gm-grid">
+                {liveNow.map((m) => (
+                  <li key={m._id}>
+                    <GameCard match={m} live={liveFor(m.home.name, m.away.name)} />
+                  </li>
                 ))}
-              </span>
-              <span className="rs-form-note">Last {form.length} settled</span>
-            </div>
+              </ul>
+              <h2 className="gm-heading">Coming up</h2>
+            </>
           )}
 
           <Section
-            loading={finishedRaw.loading}
-            error={finishedRaw.error}
-            onRetry={finishedRaw.reload}
-            empty={visibleResults.length === 0}
-            emptyText={
-              finished.length === 0
-                ? "No final scores yet. Results appear here once matches finish."
-                : "No results match these filters."
-            }
+            loading={upcoming.loading}
+            error={upcoming.error}
+            onRetry={upcoming.reload}
+            empty={visibleUpcoming.length === 0}
+            emptyText="No predictions match these filters. Try another day or league."
           >
-            <ul className="rs-list">
-              {visibleResults.map((m) => (
+            <ul className="gm-grid">
+              {visibleUpcoming.map((m) => (
                 <li key={m._id}>
-                  <ResultCard match={m} />
+                  <GameCard match={m} live={liveFor(m.home.name, m.away.name)} />
                 </li>
               ))}
             </ul>
           </Section>
         </>
+      ) : (
+        <Section
+          loading={finishedRaw.loading}
+          error={finishedRaw.error}
+          onRetry={finishedRaw.reload}
+          empty={visibleResults.length === 0}
+          emptyText={
+            finished.length === 0
+              ? "No final scores yet. Results appear here once matches finish."
+              : "No results match these filters."
+          }
+        >
+          <ul className="gm-grid">
+            {visibleResults.map((m) => (
+              <li key={m._id}>
+                <GameCard match={m} />
+              </li>
+            ))}
+          </ul>
+        </Section>
       )}
 
       <p className="hp-disclaimer">
         Predictions are probabilities, not guarantees. Only bet what you can afford to lose. Over 18s only.
       </p>
     </main>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Loading / error / empty wrapper                                     */
-/* ------------------------------------------------------------------ */
-function Section({
-  loading,
-  error,
-  onRetry,
-  empty,
-  emptyText,
-  children,
-}: {
-  loading: boolean;
-  error: string;
-  onRetry: () => void;
-  empty: boolean;
-  emptyText: string;
-  children: React.ReactNode;
-}) {
-  if (loading) {
-    return (
-      <ul className="hp-list" aria-busy="true" aria-label="Loading">
-        {[0, 1, 2].map((i) => (
-          <li key={i}>
-            <div className="mc-card mc-skeleton" />
-          </li>
-        ))}
-      </ul>
-    );
-  }
-  if (error) {
-    return (
-      <div className="hp-state">
-        <p>{error}</p>
-        <button type="button" className="btn btn-outline" onClick={onRetry}>
-          Try again
-        </button>
-      </div>
-    );
-  }
-  if (empty) return <p className="hp-state">{emptyText}</p>;
-  return <>{children}</>;
-}
-
-/* ------------------------------------------------------------------ */
-/* Upcoming match card                                                 */
-/* ------------------------------------------------------------------ */
-function Crest({ name, side }: { name: string; side: "home" | "away" }) {
-  return (
-    <span className={`mc-crest mc-crest-${side}`} aria-hidden="true">
-      {initials(name)}
-    </span>
-  );
-}
-
-function MatchCard({ match: m }: { match: Match }) {
-  const p = m.prediction ?? {};
-  const missing = (m.home.absences?.length ?? 0) + (m.away.absences?.length ?? 0);
-  const outcomes = [
-    { key: "home", name: "Home win", prob: p.homeWin, odds: m.odds?.home },
-    { key: "draw", name: "Draw", prob: p.draw, odds: m.odds?.draw },
-    { key: "away", name: "Away win", prob: p.awayWin, odds: m.odds?.away },
-  ] as const;
-
-  return (
-    <Link to={`/match/${m._id}`} className="mc-card">
-      <div className="mc-head">
-        <span className="mc-league">{m.league}</span>
-        <time className="mc-time" dateTime={m.kickoff}>
-          {formatKickoff(m.kickoff)}
-        </time>
-      </div>
-
-      <div className="mc-teams">
-        <div className="mc-team">
-          <Crest name={m.home.name} side="home" />
-          <span className="mc-team-name">{m.home.name}</span>
-        </div>
-        <span className="mc-vs">VS</span>
-        <div className="mc-team">
-          <Crest name={m.away.name} side="away" />
-          <span className="mc-team-name">{m.away.name}</span>
-        </div>
-      </div>
-
-      <div className="mc-bar" role="img" aria-label={`${m.home.name} ${pct(p.homeWin)}, draw ${pct(p.draw)}, ${m.away.name} ${pct(p.awayWin)}`}>
-        <span className="mc-bar-home" style={{ width: pct(p.homeWin) }} />
-        <span className="mc-bar-draw" style={{ width: pct(p.draw) }} />
-        <span className="mc-bar-away" style={{ width: pct(p.awayWin) }} />
-      </div>
-
-      <div className="mc-outcomes">
-        {outcomes.map((o) => (
-          <div key={o.key} className={p.predictedOutcome === o.key ? "mc-outcome is-pick" : "mc-outcome"}>
-            <span className="mc-outcome-name">{o.name}</span>
-            <span className="mc-outcome-prob">{pct(o.prob)}</span>
-            <span className="mc-outcome-odds">{o.odds ? `Odds ${o.odds.toFixed(2)}` : "No odds"}</span>
-          </div>
-        ))}
-      </div>
-
-      <div className="mc-foot">
-        <span className="mc-pick">
-          <span className="mc-pick-label">Our pick</span>
-          <strong>{outcomeLabel(m, p.predictedOutcome)}</strong>
-        </span>
-        <span className="mc-tags">
-          {missing > 0 && <span className="pp-tag">{missing} missing</span>}
-          {p.isValuePick && <span className="pp-tag pp-tag-value">Value pick</span>}
-        </span>
-      </div>
-    </Link>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Finished match card                                                 */
-/* ------------------------------------------------------------------ */
-function ResultCard({ match: m }: { match: Match }) {
-  const p = m.prediction ?? {};
-  const correct = isCorrect(m);
-  const actual = actualOutcome(m);
-  const state = correct === null ? "unknown" : correct ? "correct" : "missed";
-  const winner = actual === "home" ? "home" : actual === "away" ? "away" : null;
-
-  return (
-    <Link to={`/match/${m._id}`} className={`rs-card is-${state}`}>
-      <div className="mc-head">
-        <span className="mc-league">{m.league}</span>
-        <time className="mc-time" dateTime={m.kickoff}>
-          {shortDate(m.kickoff)} · Full time
-        </time>
-      </div>
-
-      <div className="rs-scoreline">
-        <div className={winner === "home" ? "rs-side rs-side-home is-winner" : "rs-side rs-side-home"}>
-          <span className="rs-name">{m.home.name}</span>
-          <Crest name={m.home.name} side="home" />
-        </div>
-        <div className="rs-score" aria-label={`Final score ${m.result?.homeGoals} to ${m.result?.awayGoals}`}>
-          <span>{m.result?.homeGoals}</span>
-          <span className="rs-score-dash">–</span>
-          <span>{m.result?.awayGoals}</span>
-        </div>
-        <div className={winner === "away" ? "rs-side rs-side-away is-winner" : "rs-side rs-side-away"}>
-          <Crest name={m.away.name} side="away" />
-          <span className="rs-name">{m.away.name}</span>
-        </div>
-      </div>
-
-      <div className="rs-foot">
-        <span className="rs-predicted">
-          <span className="mc-pick-label">We predicted</span>
-          <strong>{outcomeLabel(m, p.predictedOutcome)}</strong>
-          {typeof p.confidence === "number" && <span className="rs-conf">{pct(p.confidence)}</span>}
-        </span>
-        <span className={`rs-verdict is-${state}`}>
-          {state === "correct" && (
-            <>
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M4 10.5l4 4 8-9" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              Correct
-            </>
-          )}
-          {state === "missed" && (
-            <>
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
-              </svg>
-              Missed
-            </>
-          )}
-          {state === "unknown" && "Settled"}
-        </span>
-      </div>
-    </Link>
   );
 }
 

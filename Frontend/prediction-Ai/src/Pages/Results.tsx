@@ -3,7 +3,7 @@ import Header from "../nav/Header";
 function Results() {
   return (
     <>
-    <Header/>
+   
     <main className="hp-page">
       <section className="hp-intro">
         <h1 className="hp-title">Results</h1>
