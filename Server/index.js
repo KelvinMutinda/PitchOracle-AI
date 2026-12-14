@@ -31,7 +31,11 @@ app.use(
 app.use(express.json({ limit: "1mb" }));
 
 // ---------- Routes ----------
-app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
+// Light endpoint used by the keep-alive below and by uptime monitors. It never touches the database,
+// so a ping stays fast, and "db" tells you whether MongoDB is connected.
+app.get("/api/health", (_req, res) =>
+  res.json({ status: "ok", db: mongoose.connection.readyState === 1 })
+);
 app.use("/api/auth", authRoutes);
 app.use("/api/matches", matchRoutes);
 
@@ -70,6 +74,48 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ message: "Something went wrong on the server." });
 });
 
+// ---------- Keep-alive (Render free plan) ----------
+// Render puts a free web service to sleep after 15 minutes without inbound traffic, and waking it takes
+// about a minute. This calls the service's own public address on a timer so it never goes idle.
+//   KEEP_ALIVE_SECONDS  how often to ping (default 15, minimum 5)
+//   KEEP_ALIVE=off      switch it off without changing code
+// Render sets RENDER_EXTERNAL_URL by itself, so nothing runs on your computer (it is empty there).
+function startKeepAlive() {
+  const base = process.env.RENDER_EXTERNAL_URL;
+  if (!base || process.env.KEEP_ALIVE === "off") {
+    console.log("Keep-alive is off (it only runs on Render).");
+    return;
+  }
+
+  const seconds = Math.max(5, Number(process.env.KEEP_ALIVE_SECONDS) || 15);
+  const url = `${base.replace(/\/$/, "")}/api/health`;
+  let inFlight = false;
+  let failing = false;
+
+  const ping = async () => {
+    if (inFlight) return; // the last ping has not finished yet
+    inFlight = true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(url, { signal: controller.signal, headers: { "User-Agent": "keep-alive" } });
+      if (!res.ok) throw new Error(`status ${res.status}`);
+      if (failing) console.log("Keep-alive is working again.");
+      failing = false;
+    } catch (err) {
+      // Log only the first failure of a run so the logs are not flooded every few seconds
+      if (!failing) console.warn(`Keep-alive ping failed: ${err.name === "AbortError" ? "timed out" : err.message}`);
+      failing = true;
+    } finally {
+      clearTimeout(timer);
+      inFlight = false;
+    }
+  };
+
+  setInterval(ping, seconds * 1000);
+  console.log(`Keep-alive on: calling ${url} every ${seconds} seconds.`);
+}
+
 // ---------- Start ----------
 const start = async () => {
   if (!process.env.MONGO_URI || !process.env.JWT_SECRET) {
@@ -79,7 +125,10 @@ const start = async () => {
   try {
     await mongoose.connect(process.env.MONGO_URI);
     console.log("MongoDB connected");
-    app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+    app.listen(PORT, () => {
+      console.log(`Server running on port ${PORT}`);
+      startKeepAlive();
+    });
   } catch (err) {
     console.error("MongoDB connection failed:", err.message);
     process.exit(1);

@@ -1,6 +1,5 @@
 """PitchOracle AI API.  Run:  uvicorn api:app --reload --port 8000"""
 import difflib
-import math
 import os
 import random
 import re
@@ -50,8 +49,7 @@ class Fixture(BaseModel):
 
 class AnalyzeRequest(BaseModel):
     fixtures: list[Fixture]
-    target_odds: float = 80.0      # combined odds the "best slip" should reach
-    mega_games: int = 8            # how many games the "best slip" should contain
+    slip_games: int = 8            # how many games each slip should contain
 
 
 # ───────────────────────── team-name matching (live feed -> model names) ─────────────────────────
@@ -221,16 +219,6 @@ def predict_one(home: str, away: str) -> dict:
     }
 
 
-def best_per_fixture(preds: list, allow=None) -> list:
-    out = []
-    for i, p in enumerate(preds):
-        cands = [m for m in p["markets"] if allow is None or allow(m)]
-        if cands:
-            out.append((i, max(cands, key=lambda m: m["prob"])))
-    out.sort(key=lambda t: t[1]["prob"], reverse=True)
-    return out
-
-
 def make_leg(pred: dict, m: dict) -> dict:
     return {"fixture": f"{pred['home']} vs {pred['away']}", "home": pred["home"], "away": pred["away"], **m}
 
@@ -243,88 +231,96 @@ def make_slip(name: str, description: str, preds: list, picks: list) -> dict:
             "combined_prob": combined, "combined_fair_odds": round(1 / combined, 2)}
 
 
-def build_mega(preds: list, bankers: list, target: float, n: int):
-    """The 'best slip': n games (the 2 bankers + n-2 more) whose model odds multiply to about `target`.
-    Legs are chosen one market per game, then swapped around until the total is as close to the target as possible."""
-    if len(preds) < n or n < 3:
-        return None
-    min_prob = 0.45
-    odds = lambda m: 1 / m["prob"]
-    banker_idx = {i for i, _ in bankers}
-    chosen = {i: m for i, m in bankers}
-    rest = [i for i in range(len(preds)) if i not in banker_idx]
-    base = float(np.prod([odds(m) for m in chosen.values()]))
-    per_leg = (target / base) ** (1 / (n - len(chosen))) if target > base else 1.2
-
-    nearest = {}
-    for i in rest:
-        ms = [m for m in preds[i]["markets"] if m["prob"] >= min_prob]
-        if ms:
-            nearest[i] = min(ms, key=lambda m: abs(math.log(odds(m)) - math.log(per_leg)))
-    for i in sorted(nearest, key=lambda i: abs(math.log(odds(nearest[i])) - math.log(per_leg)))[: n - len(chosen)]:
-        chosen[i] = nearest[i]
-    if len(chosen) < n:
-        return None
-
-    def gap(ch):
-        return abs(math.log(float(np.prod([odds(m) for m in ch.values()])) / target))
-
-    for _ in range(40):                                       # fine-tune the total towards the target
-        best, best_gap = None, gap(chosen)
-        for i in [k for k in chosen if k not in banker_idx]:
-            for m in preds[i]["markets"]:                     # change the market for the same game
-                if m["prob"] >= min_prob and m is not chosen[i]:
-                    trial = {**chosen, i: m}
-                    if gap(trial) < best_gap - 1e-9:
-                        best, best_gap = trial, gap(trial)
-            for j in rest:                                    # or swap in a game that is not used yet
-                if j in chosen:
-                    continue
-                for m in preds[j]["markets"]:
-                    if m["prob"] >= min_prob:
-                        trial = {k: v for k, v in chosen.items() if k != i}
-                        trial[j] = m
-                        if gap(trial) < best_gap - 1e-9:
-                            best, best_gap = trial, gap(trial)
-        if best is None:
-            break
-        chosen = best
-
-    slip = make_slip(f"Best slip: {n} games, about {target:g} odds",
-                     "The 2 bankers plus the legs that bring the model's total odds closest to your target.",
-                     preds, list(chosen.items()))
-    slip["target_odds"] = target
-    return slip
+WIN_THRESHOLD = 0.85   # a straight win is only picked outright when the model gives it at least this chance
 
 
-def build_slips(preds: list, target: float = 80.0, mega_games: int = 8):
-    """Every slip has 3+ legs and always contains the day's two highest-probability picks (the 'bankers')."""
-    if len(preds) < 5:
-        return [], "Select at least 5 fixtures (10 teams) to build slips."
-    overall = best_per_fixture(preds)
-    bankers = overall[:2]
-    used = {i for i, _ in bankers}
+def at_least(probs: list, k: int) -> float:
+    """Chance that at least k of the legs win (the legs are treated as independent)."""
+    dist = [1.0]
+    for p in probs:
+        nxt = [0.0] * (len(dist) + 1)
+        for wins, v in enumerate(dist):
+            nxt[wins] += v * (1 - p)
+            nxt[wins + 1] += v * p
+        dist = nxt
+    return float(sum(dist[k:]))
 
-    def more(pool, n):
-        return [t for t in pool if t[0] not in used][:n]
 
-    wins = best_per_fixture(preds, lambda m: m["code"] in ("H", "A"))
-    goals = best_per_fixture(preds, lambda m: m["market"] in ("Goals", "Corners"))
-    slips = [
-        make_slip("Slip A: Safest", "The 3 highest-probability picks of the day, any market.",
-                  preds, bankers + more(overall, 1)),
-        make_slip("Slip B: Win picks", "The 2 bankers plus the 2 most likely outright wins.",
-                  preds, bankers + more(wins, 2)),
-        make_slip("Slip C: Goals and corners", "The 2 bankers plus the 3 best goals or corners picks.",
-                  preds, bankers + more(goals, 3)),
-    ]
-    note = None
-    mega = build_mega(preds, bankers, target, mega_games)
-    if mega:
-        slips.insert(0, mega)
+def market_key(code: str):
+    """Which trained model produced a market (its name in the report card)."""
+    if code in ("H", "A", "1X", "X2"):
+        return "result"
+    if code == "O1.5":
+        return "over15"
+    if code in ("O2.5", "U2.5"):
+        return "over25"
+    if code == "BTTS":
+        return "btts"
+    if code.startswith("C_"):
+        return "corners_o" + code[3:]                      # C_O8.5 and C_U8.5 both come from corners_o8.5
+    return None
+
+
+def trusted(code: str) -> bool:
+    """A market goes into the slips only if, in testing, its model beat a simple guess (lower log loss)."""
+    r = METRICS["markets"].get(market_key(code) or "")
+    return bool(r) and r["log_loss"] < r["baseline_log_loss"]
+
+
+def pick_for(pred: dict, style: str):
+    """The model's pick for one game, using only trusted markets.
+    style 'best': its most likely outcome in any market; 'result': a win or a double chance;
+    'goals': goals or corners. A straight win is picked outright when its chance is 85% or more."""
+    ms = [m for m in pred["markets"] if trusted(m["code"])]
+    wins = [m for m in ms if m["code"] in ("H", "A")]
+    if style in ("best", "result") and wins:
+        best_win = max(wins, key=lambda m: m["prob"])
+        if best_win["prob"] >= WIN_THRESHOLD:
+            return best_win
+    if style == "result":
+        pool = [m for m in ms if m["market"] == "Double chance"]
+    elif style == "goals":
+        pool = [m for m in ms if m["market"] in ("Goals", "Corners")]
     else:
-        note = f"Select at least {mega_games} fixtures to get the {mega_games}-game best slip."
-    return [s for s in slips if len(s["legs"]) >= 3], note
+        pool = [m for m in ms if m["code"] not in ("H", "A")]
+    return max(pool, key=lambda m: m["prob"]) if pool else None
+
+
+def build_slips(preds: list, n: int = 8):
+    """Three slips of n games each. Every leg is the model's own most likely pick for that game and the
+    games are the n it is most sure about. Nothing is bent to hit a target total."""
+    n = max(3, n)
+    if len(preds) < n:
+        return [], f"Select at least {n} fixtures to build {n}-game slips."
+    styles = [
+        ("Slip A: Best picks", f"The model's most likely outcome in the {n} games it is most sure about, any market.", "best"),
+        ("Slip B: Match results", f"Outright wins (only when the win is 85% likely or more) and double chances, in the {n} surest games.", "result"),
+        ("Slip C: Goals and corners", f"The most likely goals or corners pick in the {n} games where the model is most sure.", "goals"),
+    ]
+    slips, seen = [], []
+    for name, description, style in styles:
+        picks = [(i, m) for i, p in enumerate(preds) if (m := pick_for(p, style)) is not None]
+        picks.sort(key=lambda t: t[1]["prob"], reverse=True)
+        picks = picks[:n]
+        if len(picks) < n:
+            continue
+        key = frozenset((i, m["code"]) for i, m in picks)
+        if key in seen:
+            continue                                          # identical to an earlier slip: do not repeat it
+        seen.append(key)
+        slip = make_slip(name, description, preds, picks)
+        probs = [l["prob"] for l in slip["legs"]]
+        slip["n_legs"] = n
+        slip["expected_legs"] = round(sum(probs), 1)
+        slip["prob_all_but_one"] = at_least(probs, n - 1)
+        slips.append(slip)
+    notes = []
+    if len(slips) < 3:
+        notes.append("Some slips would have matched an earlier slip exactly or had too few reliable picks, so they are not shown.")
+    left_out = [r["label"] for r in METRICS["markets"].values() if r["log_loss"] >= r["baseline_log_loss"]]
+    if left_out:
+        notes.append("Left out because the model has not beaten a simple guess on them in testing: " + ", ".join(left_out) + ".")
+    return slips, " ".join(notes) or None
 
 
 # ───────────────────────── endpoints ─────────────────────────
@@ -385,7 +381,7 @@ def analyze(req: AnalyzeRequest):
         if (f.home, f.away) not in seen:
             seen.add((f.home, f.away))
             preds.append(predict_one(f.home, f.away))
-    slips, note = build_slips(preds, req.target_odds, req.mega_games)
+    slips, note = build_slips(preds, req.slip_games)
     return {"fixtures": preds, "slips": slips, "slips_note": note}
 
 

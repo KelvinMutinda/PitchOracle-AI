@@ -26,7 +26,9 @@ type Slip = {
   legs: Leg[];
   combined_prob: number;
   combined_fair_odds: number;
-  target_odds?: number;
+  n_legs: number;
+  expected_legs: number;
+  prob_all_but_one: number;
 };
 type MatchRow = {
   id: number;
@@ -155,8 +157,7 @@ export default function PitchOracle() {
   const [mySlip, setMySlip] = useState<Leg[]>([]);
   const [odds, setOdds] = useState<Record<string, string>>({});
   const [stake, setStake] = useState("100");
-  const [targetOdds, setTargetOdds] = useState("80");
-  const [megaGames, setMegaGames] = useState("8");
+  const [slipGames, setSlipGames] = useState("8");
   const [manualTime, setManualTime] = useState("15:00");
   const [publishNow, setPublishNow] = useState(true);
   const [publishing, setPublishing] = useState(false);
@@ -251,8 +252,7 @@ export default function PitchOracle() {
     try {
       const r = await request<{ fixtures: Analysis[]; slips: Slip[]; slips_note: string | null }>("/analyze", {
         fixtures: selected.map((s) => ({ home: s.home, away: s.away })),
-        target_odds: Number(targetOdds) > 1 ? Number(targetOdds) : 80,
-        mega_games: Math.max(3, Math.round(Number(megaGames)) || 8),
+        slip_games: Math.max(3, Math.round(Number(slipGames)) || 8),
       });
       setAnalysis(r.fixtures);
       setSlips(r.slips);
@@ -378,7 +378,10 @@ export default function PitchOracle() {
     <div key={legKey(leg)} className="po-leg">
       <div>
         <div className="po-leg-match">{leg.fixture}</div>
-        <div className="po-leg-pick">{leg.label} {legBadge(leg)}</div>
+        <div className="po-leg-pick">
+          {leg.label} {legBadge(leg)}
+          {leg.prob < 0.6 && <span className="po-badge">low confidence</span>}
+        </div>
       </div>
       <div className="po-leg-prob">{pct(leg.prob)}</div>
     </div>
@@ -470,17 +473,14 @@ export default function PitchOracle() {
           ))}
         </div>
         <div className="po-row">
-          <label className="po-check">Best slip games
-            <input className="po-select po-num" inputMode="numeric" value={megaGames} onChange={(e) => setMegaGames(e.target.value)} />
-          </label>
-          <label className="po-check">Target odds
-            <input className="po-select po-num" inputMode="decimal" value={targetOdds} onChange={(e) => setTargetOdds(e.target.value)} />
+          <label className="po-check">Games per slip
+            <input className="po-select po-num" inputMode="numeric" value={slipGames} onChange={(e) => setSlipGames(e.target.value)} />
           </label>
           <button className="po-btn" onClick={() => void analyze()} disabled={busy || selected.length === 0}>
             {busy ? "Analysing…" : "Analyse selected matches"}
           </button>
-          {selected.length > 0 && selected.length < 5 && (
-            <span className="po-muted">Slips need at least 5 fixtures (10 teams).</span>
+          {selected.length > 0 && selected.length < (Math.round(Number(slipGames)) || 8) && (
+            <span className="po-muted">Slips need at least {Math.round(Number(slipGames)) || 8} fixtures.</span>
           )}
         </div>
       </section>
@@ -552,23 +552,20 @@ export default function PitchOracle() {
         <section className="po-slips">
           {slipsNote && <div className="po-error">{slipsNote}</div>}
           {slips.map((s) => (
-            <div key={s.name} className={`po-card ${s.target_odds ? "po-card-best" : ""}`}>
+            <div key={s.name} className="po-card">
               <h2>{s.name}</h2>
               <p className="po-muted">{s.description}</p>
               {s.legs.map(renderLeg)}
-              <div className="po-total">
-                <span>
-                  All legs win: <strong>{s.combined_prob < 0.1 ? `${(s.combined_prob * 100).toFixed(1)}%` : pct(s.combined_prob)}</strong>
-                  {s.combined_prob < 0.1 && ` (about 1 in ${Math.round(1 / s.combined_prob)})`}
-                </span>
-                <span>Model odds: <strong>{s.combined_fair_odds}</strong></span>
+              <div className="po-stats po-stats-slip">
+                <div><span>{s.expected_legs} of {s.n_legs}</span>Legs expected to win</div>
+                <div><span>{pct(s.prob_all_but_one)}</span>Chance at most one leg fails</div>
+                <div><span>{pct(s.combined_prob)}</span>Chance every leg wins</div>
+                <div><span>{s.combined_fair_odds}</span>Model odds</div>
               </div>
-              {s.target_odds && (
-                <p className="po-muted">
-                  A long accumulator pays big because it rarely wins. Bookmaker prices will differ from these model odds, so
-                  enter the real odds in the calculator before you decide.
-                </p>
-              )}
+              <p className="po-muted">
+                The model picks its most likely outcome in each game and does not stretch anything to reach a target.
+                Bookmaker prices will differ from the model odds, so enter the real odds in the calculator.
+              </p>
               <button className="po-btn po-btn-ghost" onClick={() => setMySlip(s.legs)}>Use in calculator</button>
             </div>
           ))}
@@ -660,7 +657,8 @@ export default function PitchOracle() {
             </table>
           </div>
           <p className="po-muted">
-            A market is only worth trusting where its log loss is lower than the baseline (shown green).
+            A market is only worth trusting where its log loss is lower than the baseline (shown green). Markets that fail
+            this test are left out of the slips.
           </p>
         </section>
       )}
