@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react";
-import Header from "../nav/Header";
 import { GameCard, Section, actualOutcome, isCorrect, isLiveNow, useLiveScores, useMatches } from "./gameUi";
 
 type Filter = "all" | "correct" | "missed";
