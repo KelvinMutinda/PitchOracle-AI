@@ -4,8 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js",
-    "dev": "node --watch index.js",
+    "start": "node init && node index.js",
+    "dev": "node init && node --watch index.js",
     "test": "echo \"No tests yet\" && exit 0"
   },
   "engines": {

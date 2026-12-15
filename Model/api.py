@@ -162,6 +162,9 @@ def minute_label(m: dict, kickoff: datetime):
 
 
 # ───────────────────────── predictions ─────────────────────────
+WIN_THRESHOLD = 0.65   # a straight win replaces a double chance once the model gives it at least this chance
+
+
 def prob_yes(name: str, x):
     m = MODELS.get(name)
     return float(m.predict_proba(x)[0][1]) if m is not None else None
@@ -170,6 +173,52 @@ def prob_yes(name: str, x):
 def market(group: str, code: str, label: str, prob: float) -> dict:
     prob = float(min(max(prob, 0.001), 0.999))
     return {"market": group, "code": code, "label": label, "prob": prob, "fair_odds": round(1 / prob, 2)}
+
+
+def market_key(code: str):
+    """Which trained model produced a market (its name in the report card)."""
+    if code in ("H", "A", "1X", "X2"):
+        return "result"
+    if code == "O1.5":
+        return "over15"
+    if code in ("O2.5", "U2.5"):
+        return "over25"
+    if code == "BTTS":
+        return "btts"
+    if code.startswith("C_"):
+        return "corners_o" + code[3:]                      # C_O8.5 and C_U8.5 both come from corners_o8.5
+    return None
+
+
+def trusted(code: str) -> bool:
+    """A market is used for picks and slips only if, in testing, its model beat a simple guess (lower log loss)."""
+    r = METRICS["markets"].get(market_key(code) or "")
+    return bool(r) and r["log_loss"] < r["baseline_log_loss"]
+
+
+def pool(pred: dict, exclude=()) -> list:
+    """Trusted markets of one game, most likely first, skipping any code in `exclude`."""
+    return [m for m in pred["markets"] if trusted(m["code"]) and m["code"] not in exclude]
+
+
+def top(ms: list):
+    return max(ms, key=lambda m: m["prob"]) if ms else None
+
+
+def summary_picks(pred: dict) -> dict:
+    """The model's headline picks for one game, trusted markets only."""
+    ms = pool(pred)
+    best_win = top([m for m in ms if m["code"] in ("H", "A")])
+    if best_win and best_win["prob"] >= WIN_THRESHOLD:
+        result = best_win
+    else:
+        result = top([m for m in ms if m["market"] == "Double chance"]) or best_win
+    return {
+        "best": top(ms),
+        "result": result,
+        "goals": top([m for m in ms if m["market"] == "Goals"]),
+        "corners": top([m for m in ms if m["market"] == "Corners"]),
+    }
 
 
 def predict_one(home: str, away: str) -> dict:
@@ -207,7 +256,7 @@ def predict_one(home: str, away: str) -> dict:
 
     xh, xa = STATE.expected_goals(home, away)
     xch, xca = STATE.expected_corners(home, away)
-    return {
+    pred = {
         "home": home, "away": away,
         "probs": {"H": ph, "D": pdraw, "A": pa},
         "markets": markets, "best_pick": markets[0],
@@ -217,21 +266,21 @@ def predict_one(home: str, away: str) -> dict:
         "form": {"home": STATE.summary(home), "away": STATE.summary(away)},
         "elo": {"home": round(STATE.get_elo(home)), "away": round(STATE.get_elo(away))},
     }
+    pred["picks"] = summary_picks(pred)
+    return pred
 
 
+# ───────────────────────── slips ─────────────────────────
 def make_leg(pred: dict, m: dict) -> dict:
     return {"fixture": f"{pred['home']} vs {pred['away']}", "home": pred["home"], "away": pred["away"], **m}
 
 
-def make_slip(name: str, description: str, preds: list, picks: list) -> dict:
+def make_slip(name: str, preds: list, picks: list) -> dict:
     legs = [make_leg(preds[i], m) for i, m in picks]
     legs.sort(key=lambda l: l["prob"], reverse=True)
     combined = float(np.prod([l["prob"] for l in legs]))
-    return {"name": name, "description": description, "legs": legs,
+    return {"name": name, "description": "", "legs": legs,
             "combined_prob": combined, "combined_fair_odds": round(1 / combined, 2)}
-
-
-WIN_THRESHOLD = 0.85   # a straight win is only picked outright when the model gives it at least this chance
 
 
 def at_least(probs: list, k: int) -> float:
@@ -246,82 +295,98 @@ def at_least(probs: list, k: int) -> float:
     return float(sum(dist[k:]))
 
 
-def market_key(code: str):
-    """Which trained model produced a market (its name in the report card)."""
-    if code in ("H", "A", "1X", "X2"):
-        return "result"
-    if code == "O1.5":
-        return "over15"
-    if code in ("O2.5", "U2.5"):
-        return "over25"
-    if code == "BTTS":
-        return "btts"
-    if code.startswith("C_"):
-        return "corners_o" + code[3:]                      # C_O8.5 and C_U8.5 both come from corners_o8.5
-    return None
+def greedy(cands: list, n: int, cap: int, used: set | None = None) -> list:
+    """Take the most likely (game, market) pairs first: one leg per game, and no market code
+    more than `cap` times, so a slip is not filled with a single kind of bet."""
+    used = set() if used is None else used
+    counts, picks = {}, []
+    for i, m in sorted(cands, key=lambda t: t[1]["prob"], reverse=True):
+        if len(picks) >= n:
+            break
+        if i in used or counts.get(m["code"], 0) >= cap:
+            continue
+        used.add(i)
+        counts[m["code"]] = counts.get(m["code"], 0) + 1
+        picks.append((i, m))
+    return picks
 
 
-def trusted(code: str) -> bool:
-    """A market goes into the slips only if, in testing, its model beat a simple guess (lower log loss)."""
-    r = METRICS["markets"].get(market_key(code) or "")
-    return bool(r) and r["log_loss"] < r["baseline_log_loss"]
+def picks_best(preds: list, n: int, ex: dict) -> list:
+    """Slip A: the surest pick per game across every trusted market, any one market capped at a third."""
+    cands = [(i, m) for i, p in enumerate(preds) for m in pool(p, ex.get(i, ()))]
+    return greedy(cands, n, -(-n // 3))
 
 
-def pick_for(pred: dict, style: str, exclude: frozenset = frozenset()):
-    """The model's pick for one game, using only trusted markets and skipping any code in `exclude`.
-    style 'best': its most likely outcome in any market; 'result': a win or a double chance;
-    'goals': goals or corners. A straight win is picked outright when its chance is 85% or more.
-    If a style has nothing for this game it falls back to the 'best' pool, so every slip can reach n games."""
-    ms = [m for m in pred["markets"] if trusted(m["code"]) and m["code"] not in exclude]
-    wins = [m for m in ms if m["code"] in ("H", "A")]
-    if style in ("best", "result") and wins:
-        best_win = max(wins, key=lambda m: m["prob"])
-        if best_win["prob"] >= WIN_THRESHOLD:
-            return best_win
-    if style == "result":
-        pool = [m for m in ms if m["market"] == "Double chance"]
-    elif style == "goals":
-        pool = [m for m in ms if m["market"] in ("Goals", "Corners")]
-    else:
-        pool = [m for m in ms if m["code"] not in ("H", "A")]
-    if not pool:
-        pool = [m for m in ms if m["code"] not in ("H", "A")]
-    return max(pool, key=lambda m: m["prob"]) if pool else None
+def picks_results(preds: list, n: int, ex: dict) -> list:
+    """Slip B: a direct win where the model gives it WIN_THRESHOLD or more (at most half the slip),
+    a double chance everywhere else."""
+    cap = max(1, n // 2)
+    strong, rest = [], []
+    for i, p in enumerate(preds):
+        ms = pool(p, ex.get(i, ()))
+        bw = top([m for m in ms if m["code"] in ("H", "A")])
+        bd = top([m for m in ms if m["market"] == "Double chance"])
+        if bw and bw["prob"] >= WIN_THRESHOLD:
+            strong.append((i, bw, bd))
+        elif bd:
+            rest.append((i, bd))
+    strong.sort(key=lambda t: t[1]["prob"], reverse=True)
+    picks = [(i, bw) for i, bw, _ in strong[:cap]]
+    rest += [(i, bd) for i, _, bd in strong[cap:] if bd]
+    rest.sort(key=lambda t: t[1]["prob"], reverse=True)
+    return (picks + rest)[:n]
+
+
+def picks_goals_corners(preds: list, n: int, ex: dict) -> list:
+    """Slip C: half corners, half goals, each from the games where that market is surest."""
+    k = n // 2
+    corner_c, goal_c = [], []
+    for i, p in enumerate(preds):
+        for m in pool(p, ex.get(i, ())):
+            if m["market"] == "Corners":
+                corner_c.append((i, m))
+            elif m["market"] == "Goals":
+                goal_c.append((i, m))
+    used: set = set()
+    picks = greedy(corner_c, k, max(1, -(-k // 2)), used)
+    picks += greedy(goal_c, n - len(picks), -(-n // 3), used)
+    if len(picks) < n:
+        picks += greedy(corner_c, n - len(picks), n, used)
+    return picks
+
+
+SLIP_STYLES = [
+    ("Slip A: Best picks", picks_best),
+    ("Slip B: Match results", picks_results),
+    ("Slip C: Goals and corners", picks_goals_corners),
+]
 
 
 def build_slips(preds: list, n: int = 8):
-    """Three slips of exactly n games each. Every leg is the model's own most likely trusted pick for that
-    game and each slip keeps the n games the model is most sure about. A slip that would repeat an earlier
-    one is rebuilt with each game's next-best pick."""
+    """Three slips of exactly n games each, each built from a different kind of market.
+    Only markets that beat a simple guess in testing are used. A slip that would repeat an
+    earlier one is rebuilt with each game's next-best pick."""
     n = max(3, n)
     if len(preds) < n:
         return [], f"Select at least {n} fixtures to build {n}-game slips."
-    styles = [
-        ("Slip A: Best picks", "", "best"),
-        ("Slip B: Match results", "", "result"),
-        ("Slip C: Goals and corners", "", "goals"),
-    ]
     slips, seen = [], []
-    for name, description, style in styles:
+    for name, build in SLIP_STYLES:
         excluded: dict = {}
         for _ in range(4):
-            picks = [(i, m) for i, p in enumerate(preds)
-                     if (m := pick_for(p, style, frozenset(excluded.get(i, ())))) is not None]
-            picks.sort(key=lambda t: t[1]["prob"], reverse=True)
-            picks = picks[:n]
+            picks = build(preds, n, excluded)
             if len(picks) < n:
                 break
             key = frozenset((i, m["code"]) for i, m in picks)
             if key not in seen:
                 seen.append(key)
-                slip = make_slip(name, description, preds, picks)
+                slip = make_slip(name, preds, picks)
                 probs = [l["prob"] for l in slip["legs"]]
                 slip["n_legs"] = n
                 slip["expected_legs"] = round(sum(probs), 1)
                 slip["prob_all_but_one"] = at_least(probs, n - 1)
                 slips.append(slip)
                 break
-            for i, m in picks:                                # identical to an earlier slip: use next-best picks
+            for i, m in picks:
                 excluded.setdefault(i, set()).add(m["code"])
     notes = []
     if len(slips) < 3:
@@ -385,13 +450,19 @@ def predict(f: Fixture):
 def analyze(req: AnalyzeRequest):
     if not req.fixtures:
         raise HTTPException(400, "Select at least one fixture")
-    seen, preds = set(), []
+    seen, preds, skipped = set(), [], []
     for f in req.fixtures:
-        if (f.home, f.away) not in seen:
-            seen.add((f.home, f.away))
+        if (f.home, f.away) in seen:
+            continue
+        seen.add((f.home, f.away))
+        try:
             preds.append(predict_one(f.home, f.away))
+        except HTTPException:                                  # a team the model does not know: skip that game only
+            skipped.append(f"{f.home} vs {f.away}")
+    if not preds:
+        raise HTTPException(404, "None of these teams are in the model.")
     slips, note = build_slips(preds, req.slip_games)
-    return {"fixtures": preds, "slips": slips, "slips_note": note}
+    return {"fixtures": preds, "slips": slips, "slips_note": note, "skipped": skipped}
 
 
 @app.get("/sample-fixtures")

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
 
 const API = import.meta.env.VITE_ORACLE_API ?? "https://pitchoracle-ai-model.onrender.com"; // PitchOracle AI service
@@ -67,6 +67,8 @@ type DatasetSummary = {
 type DatasetRow = Record<string, string | number | null>;
 type Pair = { home: string; away: string; kickoff?: string; league?: string; sample?: boolean };
 type LegState = "won" | "lost" | "live" | "pending";
+
+const MAX_RANGE_DAYS = 7;
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 const pairKey = (p: Pair) => `${p.home}|${p.away}`;
@@ -171,6 +173,10 @@ export default function PitchOracle() {
   const [loadingMatches, setLoadingMatches] = useState(false);
   const [matchError, setMatchError] = useState("");
   const [selected, setSelected] = useState<Pair[]>([]);
+  const [loadFrom, setLoadFrom] = useState(todayStr());
+  const [loadTo, setLoadTo] = useState(todayStr());
+  const [loadingRange, setLoadingRange] = useState(false);
+  const [loadNote, setLoadNote] = useState("");
   const [mHome, setMHome] = useState("");
   const [mAway, setMAway] = useState("");
   const [analysis, setAnalysis] = useState<Analysis[]>([]);
@@ -265,14 +271,52 @@ export default function PitchOracle() {
     setMAway("");
   };
 
-  const loadSample = async () => {
+  // Loads the real games for every day from "From" to "To" into the selection.
+  const loadRange = async () => {
     setError("");
+    setLoadNote("");
+    if (!loadFrom || !loadTo) return setError("Choose both dates.");
+    if (loadTo < loadFrom) return setError("The end date must be on or after the start date.");
+
+    const days: string[] = [];
+    for (let d = loadFrom; d <= loadTo && days.length <= MAX_RANGE_DAYS; d = shiftDate(d, 1)) days.push(d);
+    if (days.length > MAX_RANGE_DAYS) return setError(`Choose ${MAX_RANGE_DAYS} days or fewer.`);
+
+    setLoadingRange(true);
+    const found: Pair[] = [];
+    let failure = "";
     try {
-      const r = await request<{ fixtures: Pair[] }>("/sample-fixtures?n=10");
-      setSelected(r.fixtures.map((f) => ({ ...f, sample: true })));
+      for (const d of days) {
+        const r = await request<{ matches: MatchRow[] }>(`/matches?date=${d}`);
+        r.matches
+          .filter((m) => m.analyzable && m.status !== "FINISHED")
+          .forEach((m) => {
+            const p = pairOf(m);
+            if (p) found.push(p);
+          });
+      }
     } catch (e) {
-      setError((e as Error).message);
+      failure = (e as Error).message;
     }
+
+    let added = 0;
+    setSelected((list) => {
+      const next = [...list];
+      for (const p of found) {
+        if (!next.some((s) => pairKey(s) === pairKey(p))) {
+          next.push(p);
+          added++;
+        }
+      }
+      return next;
+    });
+    setLoadingRange(false);
+    if (failure) setError(failure);
+    setLoadNote(
+      found.length === 0 && !failure
+        ? "No upcoming games the model can analyse in this range."
+        : `Added ${added} game${added === 1 ? "" : "s"} from ${days.length} day${days.length === 1 ? "" : "s"}.`
+    );
   };
 
   const analyze = async () => {
@@ -411,7 +455,7 @@ export default function PitchOracle() {
     return "pending";
   };
 
-  const renderLeg = (leg: Leg, extra?: React.ReactNode) => {
+  const renderLeg = (leg: Leg, extra?: ReactNode) => {
     const { state, text } = legInfo(leg);
     return (
       <div key={legKey(leg)} className={`pw-leg is-${state}`}>
@@ -510,6 +554,21 @@ export default function PitchOracle() {
         <div className="pw-card-head">
           <h2>Selection <em>{selected.length}</em></h2>
         </div>
+
+        <div className="pw-toolbar">
+          <label className="pw-field">From
+            <input className="pw-input" type="date" value={loadFrom} onChange={(e) => setLoadFrom(e.target.value)} />
+          </label>
+          <label className="pw-field">To
+            <input className="pw-input" type="date" value={loadTo} min={loadFrom} onChange={(e) => setLoadTo(e.target.value)} />
+          </label>
+          <button className="pw-btn pw-btn-solid" onClick={() => void loadRange()} disabled={loadingRange}>
+            {loadingRange ? "Loading…" : "Load games"}
+          </button>
+          <button className="pw-btn" onClick={() => setSelected([])} disabled={selected.length === 0}>Clear</button>
+          {loadNote && <span className="pw-muted">{loadNote}</span>}
+        </div>
+
         <div className="pw-toolbar">
           <select className="pw-input" value={mHome} onChange={(e) => setMHome(e.target.value)}>
             <option value="">Home team</option>
@@ -530,8 +589,6 @@ export default function PitchOracle() {
           </select>
           <input className="pw-input pw-time" type="time" value={manualTime} onChange={(e) => setManualTime(e.target.value)} />
           <button className="pw-btn" onClick={addManual}>Add</button>
-          <button className="pw-btn" onClick={() => void loadSample()}>Sample</button>
-          <button className="pw-btn" onClick={() => setSelected([])} disabled={selected.length === 0}>Clear</button>
         </div>
 
         {selected.length > 0 && (
