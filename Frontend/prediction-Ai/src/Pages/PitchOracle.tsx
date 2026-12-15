@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-const API = import.meta.env.VITE_ORACLE_API ?? "http://localhost:8000";            // PitchOracle AI service
+const API = import.meta.env.VITE_ORACLE_API ?? "https://pitchoracle-ai-model.onrender.com";            // PitchOracle AI service
 const NODE_API = import.meta.env.VITE_API_URL ?? "https://pitchoracle-ai.onrender.com"; // your Node/Mongo server
 
 type Team = { name: string; league: string };
