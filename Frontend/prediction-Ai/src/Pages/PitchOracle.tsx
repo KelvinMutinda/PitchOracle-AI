@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-const API = import.meta.env.VITE_ORACLE_API ?? "https://pitchoracle-ai-model.onrender.com";            // PitchOracle AI service
-const NODE_API = import.meta.env.VITE_API_URL ?? "https://pitchoracle-ai.onrender.com"; // your Node/Mongo server
+
+const API = import.meta.env.VITE_ORACLE_API ?? "https://pitchoracle-ai-model.onrender.com"; // PitchOracle AI service
+const NODE_API = import.meta.env.VITE_API_URL ?? "https://pitchoracle-ai.onrender.com";      // Node/Mongo server
 
 type Team = { name: string; league: string };
 type Probs = { H: number; D: number; A: number };
@@ -65,6 +66,7 @@ type DatasetSummary = {
 };
 type DatasetRow = Record<string, string | number | null>;
 type Pair = { home: string; away: string; kickoff?: string; league?: string; sample?: boolean };
+type LegState = "won" | "lost" | "live" | "pending";
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 const pairKey = (p: Pair) => `${p.home}|${p.away}`;
@@ -78,9 +80,13 @@ const seasonFor = (iso: string) => {
   return `${start}/${String(start + 1).slice(2)}`;
 };
 
-const todayStr = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const fmt = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const todayStr = () => fmt(new Date());
+const shiftDate = (from: string, days: number) => {
+  const d = new Date(`${from}T12:00:00`);
+  d.setDate(d.getDate() + days);
+  return fmt(d);
 };
 
 async function request<T>(path: string, body?: unknown): Promise<T> {
@@ -126,16 +132,32 @@ function statusText(m: MatchRow): string {
   }
 }
 
+const isLive = (m: MatchRow) => m.status === "IN_PLAY" || m.status === "PAUSED";
+const hasScore = (m: MatchRow) => m.score.home !== null && m.score.away !== null;
+
 function ProbBar({ p }: { p: Probs }) {
   return (
-    <>
-      <div className="po-bar" role="img" aria-label={`Home ${pct(p.H)}, draw ${pct(p.D)}, away ${pct(p.A)}`}>
-        <div className="po-seg po-seg-home" style={{ width: `${p.H * 100}%` }}>{pct(p.H)}</div>
-        <div className="po-seg po-seg-draw" style={{ width: `${p.D * 100}%` }}>{pct(p.D)}</div>
-        <div className="po-seg po-seg-away" style={{ width: `${p.A * 100}%` }}>{pct(p.A)}</div>
+    <div className="pw-prob">
+      <div className="pw-bar" role="img" aria-label={`Home ${pct(p.H)}, draw ${pct(p.D)}, away ${pct(p.A)}`}>
+        <div className="pw-seg pw-seg-h" style={{ width: `${p.H * 100}%` }} />
+        <div className="pw-seg pw-seg-d" style={{ width: `${p.D * 100}%` }} />
+        <div className="pw-seg pw-seg-a" style={{ width: `${p.A * 100}%` }} />
       </div>
-      <div className="po-legend"><span>Home win</span><span>Draw</span><span>Away win</span></div>
-    </>
+      <div className="pw-prob-labels">
+        <span>Home <b>{pct(p.H)}</b></span>
+        <span>Draw <b>{pct(p.D)}</b></span>
+        <span>Away <b>{pct(p.A)}</b></span>
+      </div>
+    </div>
+  );
+}
+
+function Tile({ value, label }: { value: string | number; label: string }) {
+  return (
+    <div className="pw-tile">
+      <span className="pw-tile-v">{value}</span>
+      <span className="pw-tile-l">{label}</span>
+    </div>
   );
 }
 
@@ -184,7 +206,7 @@ export default function PitchOracle() {
         setTeams(t.teams);
         setMetrics(m);
       })
-      .catch(() => setError(`Cannot reach the PitchOracle API at ${API}. Is it running?`));
+      .catch(() => setError(`Cannot reach the PitchOracle API at ${API}.`));
   }, []);
 
   // ---------- matchday fixtures + live scores ----------
@@ -209,7 +231,6 @@ export default function PitchOracle() {
     void loadMatches();
   }, [loadMatches]);
 
-  // refresh every minute while "Live updates" is on (the free feed allows 10 requests a minute)
   useEffect(() => {
     if (!liveOn || date !== todayStr()) return;
     const id = window.setInterval(() => void loadMatches(true), 60_000);
@@ -223,6 +244,14 @@ export default function PitchOracle() {
 
   const toggleSelected = (p: Pair) =>
     setSelected((list) => (list.some((s) => pairKey(s) === pairKey(p)) ? list.filter((s) => pairKey(s) !== pairKey(p)) : [...list, p]));
+
+  const pairOf = (m: MatchRow): Pair | null =>
+    m.home && m.away ? { home: m.home, away: m.away, kickoff: m.kickoff, league: m.competition } : null;
+
+  const selectAll = () => {
+    const pairs = matches.map(pairOf).filter((p): p is Pair => p !== null);
+    setSelected((list) => [...list, ...pairs.filter((p) => !list.some((s) => pairKey(s) === pairKey(p)))]);
+  };
 
   const addManual = () => {
     setError("");
@@ -285,7 +314,7 @@ export default function PitchOracle() {
       let ok = 0, skipped = 0, failed = 0, samples = 0;
       for (const a of analysis) {
         const pair = selected.find((s) => s.home === a.home && s.away === a.away);
-        if (pair?.sample) { samples++; continue; }          // random test pairings are never published
+        if (pair?.sample) { samples++; continue; }
         if (!pair?.kickoff) { failed++; continue; }
         const day = pair.kickoff.slice(0, 10);
         if (existing.some((e) => e.home?.name === a.home && e.away?.name === a.away && e.kickoff?.slice(0, 10) === day)) {
@@ -317,8 +346,8 @@ export default function PitchOracle() {
         if (res.ok) ok++; else failed++;
       }
       setNotice(
-        `${publishNow ? "Published" : "Saved as draft"}: ${ok}. Already on the Home page: ${skipped}. Failed: ${failed}.` +
-          (samples ? ` ${samples} sample fixture(s) were not published because they are not real matches.` : "")
+        `${publishNow ? "Published" : "Saved as draft"}: ${ok} · Already live: ${skipped} · Failed: ${failed}` +
+          (samples ? ` · ${samples} sample fixture(s) skipped` : "")
       );
     } catch (e) {
       setError((e as Error).message);
@@ -360,90 +389,129 @@ export default function PitchOracle() {
       .catch(() => setDsRows([]));
   }, [dsOpen, dsLeague]);
 
-  // ---------- small render helpers ----------
-  const legBadge = (leg: Leg) => {
+  // ---------- leg state: green when the bet wins, red when it loses ----------
+  const legInfo = (leg: Leg): { state: LegState; text: string } => {
     const m = matchFor(leg.home, leg.away);
-    if (!m || m.score.home === null || m.score.away === null) return null;
+    if (!m || !hasScore(m)) return { state: "pending", text: "" };
+    const score = `${m.score.home}–${m.score.away}`;
     if (m.status === "FINISHED") {
-      const r = legResult(leg.code, m.score.home, m.score.away);
-      if (r === "n/a") return <span className="po-badge">FT {m.score.home}–{m.score.away} · check corners yourself</span>;
-      return <span className={`po-badge po-badge-${r}`}>{r === "won" ? "Won" : "Lost"} · FT {m.score.home}–{m.score.away}</span>;
+      const r = legResult(leg.code, m.score.home as number, m.score.away as number);
+      if (r === "n/a") return { state: "pending", text: `FT ${score}` };
+      return { state: r, text: `FT ${score}` };
     }
-    if (m.status === "IN_PLAY" || m.status === "PAUSED")
-      return <span className="po-badge po-badge-live">Live {m.score.home}–{m.score.away}</span>;
-    return null;
+    if (isLive(m)) return { state: "live", text: `Live ${score}` };
+    return { state: "pending", text: "" };
   };
 
-  const renderLeg = (leg: Leg) => (
-    <div key={legKey(leg)} className="po-leg">
-      <div>
-        <div className="po-leg-match">{leg.fixture}</div>
-        <div className="po-leg-pick">
-          {leg.label} {legBadge(leg)}
-          {leg.prob < 0.6 && <span className="po-badge">low confidence</span>}
+  const slipState = (legs: Leg[]): LegState => {
+    const states = legs.map((l) => legInfo(l).state);
+    if (states.includes("lost")) return "lost";
+    if (states.length > 0 && states.every((s) => s === "won")) return "won";
+    if (states.includes("live")) return "live";
+    return "pending";
+  };
+
+  const renderLeg = (leg: Leg, extra?: React.ReactNode) => {
+    const { state, text } = legInfo(leg);
+    return (
+      <div key={legKey(leg)} className={`pw-leg is-${state}`}>
+        <div className="pw-leg-main">
+          <span className="pw-leg-fixture">{leg.fixture}</span>
+          <span className="pw-leg-pick">{leg.label}</span>
+        </div>
+        <div className="pw-leg-side">
+          {text && <span className={`pw-tag is-${state}`}>{state === "won" ? "Won" : state === "lost" ? "Lost" : ""} {text}</span>}
+          <span className="pw-leg-prob">{pct(leg.prob)}</span>
+          {extra}
         </div>
       </div>
-      <div className="po-leg-prob">{pct(leg.prob)}</div>
-    </div>
-  );
+    );
+  };
+
+  const minGames = Math.round(Number(slipGames)) || 8;
 
   return (
-    <div className="po-page">
-      <h1 className="po-title">PitchOracle AI</h1>
-      <p className="po-sub">
-        Pick the day’s matches, let the model compare every market (win, double chance, goals, corners) and build
-        slips. These are probabilities, not guarantees.
-      </p>
-      {error && <div className="po-error">{error}</div>}
-
-      {/* 1. Matchday */}
-      <section className="po-card">
-        <h2>1. Matchday fixtures</h2>
-        <div className="po-row">
-          <input className="po-select" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
-          <button className="po-btn po-btn-ghost" onClick={() => void loadMatches()} disabled={loadingMatches}>
-            {loadingMatches ? "Loading…" : "Refresh"}
-          </button>
-          <label className="po-check">
-            <input type="checkbox" checked={liveOn} onChange={(e) => setLiveOn(e.target.checked)} />
-            Live updates (every minute)
-          </label>
-          {updatedAt && <span className="po-muted">Updated {updatedAt.toLocaleTimeString()}</span>}
+    <div className="pw-page">
+      <header className="pw-head">
+        <h1>PitchOracle <span>AI</span></h1>
+        <div className="pw-head-stats">
+          <Tile value={matches.length} label="Games today" />
+          <Tile value={selected.length} label="Selected" />
         </div>
-        {matchError && <div className="po-error">{matchError}</div>}
-        {!matchError && matches.length === 0 && !loadingMatches && (
-          <p className="po-muted">No matches found for this date in the leagues the model knows.</p>
-        )}
-        {matches.map((m) => {
-          const pair: Pair | null = m.home && m.away ? { home: m.home, away: m.away, kickoff: m.kickoff, league: m.competition } : null;
-          const hasScore = m.score.home !== null && m.score.away !== null;
-          return (
-            <label key={m.id} className={`po-match ${m.analyzable ? "" : "po-match-off"}`}>
-              <input
-                type="checkbox"
-                disabled={!pair}
-                checked={pair ? isSelected(pair) : false}
-                onChange={() => pair && toggleSelected(pair)}
-              />
-              <span className="po-match-teams">
-                {m.home_api} <em>vs</em> {m.away_api}
-                <small>{m.competition}{!m.analyzable && " · not in the model, add it manually below"}</small>
-              </span>
-              <span className={`po-status ${m.status === "IN_PLAY" ? "po-status-live" : ""}`}>
-                {hasScore && m.status !== "TIMED" && m.status !== "SCHEDULED" ? `${m.score.home}–${m.score.away} · ` : ""}
-                {statusText(m)}
-              </span>
+      </header>
+
+      {error && <div className="pw-alert" onClick={() => setError("")}>{error}</div>}
+
+      {/* 1. Fixtures */}
+      <section className="pw-card">
+        <div className="pw-card-head">
+          <h2>Fixtures</h2>
+          <div className="pw-toolbar">
+            <button className="pw-btn pw-btn-icon" onClick={() => setDate(shiftDate(date, -1))} aria-label="Previous day">‹</button>
+            <input className="pw-input" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+            <button className="pw-btn pw-btn-icon" onClick={() => setDate(shiftDate(date, 1))} aria-label="Next day">›</button>
+            <button className="pw-btn" onClick={() => setDate(todayStr())}>Today</button>
+            <button className="pw-btn" onClick={() => void loadMatches()} disabled={loadingMatches}>
+              {loadingMatches ? "Loading…" : "Refresh"}
+            </button>
+            <button className="pw-btn" onClick={selectAll} disabled={matches.length === 0}>Select all</button>
+            <label className="pw-switch">
+              <input type="checkbox" checked={liveOn} onChange={(e) => setLiveOn(e.target.checked)} />
+              <i /> Live
             </label>
-          );
-        })}
-        <p className="po-muted">Scores come from a free feed and can lag the real match by a few minutes.</p>
+            {updatedAt && <span className="pw-muted">{updatedAt.toLocaleTimeString()}</span>}
+          </div>
+        </div>
+
+        {matchError && <div className="pw-alert">{matchError}</div>}
+        {!matchError && matches.length === 0 && !loadingMatches && <p className="pw-empty">No matches on this date.</p>}
+
+        <div className="pw-games">
+          {matches.map((m) => {
+            const pair = pairOf(m);
+            const on = pair ? isSelected(pair) : false;
+            const scored = hasScore(m) && m.status !== "TIMED" && m.status !== "SCHEDULED";
+            const live = isLive(m);
+            return (
+              <button
+                key={m.id}
+                type="button"
+                disabled={!pair}
+                className={`pw-game ${on ? "is-on" : ""} ${live ? "is-live" : ""} ${!m.analyzable ? "is-off" : ""}`}
+                onClick={() => pair && toggleSelected(pair)}
+              >
+                <div className="pw-game-top">
+                  <span className="pw-league">{m.competition}</span>
+                  <span className={`pw-status ${live ? "is-live" : ""} ${m.status === "FINISHED" ? "is-ft" : ""}`}>
+                    {live && <i className="pw-dot" />}
+                    {statusText(m)}
+                  </span>
+                </div>
+                <div className="pw-team">
+                  <span className="pw-crest">{m.home_api.charAt(0)}</span>
+                  <span className="pw-name">{m.home_api}</span>
+                  <span className="pw-score">{scored ? m.score.home : ""}</span>
+                </div>
+                <div className="pw-team">
+                  <span className="pw-crest">{m.away_api.charAt(0)}</span>
+                  <span className="pw-name">{m.away_api}</span>
+                  <span className="pw-score">{scored ? m.score.away : ""}</span>
+                </div>
+                <span className="pw-check" aria-hidden="true">{on ? "✓" : ""}</span>
+                {!m.analyzable && <span className="pw-unavail">Not in model</span>}
+              </button>
+            );
+          })}
+        </div>
       </section>
 
-      {/* 2. My selection */}
-      <section className="po-card">
-        <h2>2. Your selection ({selected.length} fixtures, {selected.length * 2} teams)</h2>
-        <div className="po-row">
-          <select className="po-select" value={mHome} onChange={(e) => setMHome(e.target.value)}>
+      {/* 2. Selection */}
+      <section className="pw-card">
+        <div className="pw-card-head">
+          <h2>Selection <em>{selected.length}</em></h2>
+        </div>
+        <div className="pw-toolbar">
+          <select className="pw-input" value={mHome} onChange={(e) => setMHome(e.target.value)}>
             <option value="">Home team</option>
             {Object.entries(groups).map(([league, list]) => (
               <optgroup key={league} label={league}>
@@ -451,8 +519,8 @@ export default function PitchOracle() {
               </optgroup>
             ))}
           </select>
-          <span className="po-vs">vs</span>
-          <select className="po-select" value={mAway} onChange={(e) => setMAway(e.target.value)}>
+          <span className="pw-vs">vs</span>
+          <select className="pw-input" value={mAway} onChange={(e) => setMAway(e.target.value)}>
             <option value="">Away team</option>
             {Object.entries(groups).map(([league, list]) => (
               <optgroup key={league} label={league}>
@@ -460,184 +528,179 @@ export default function PitchOracle() {
               </optgroup>
             ))}
           </select>
-          <input className="po-select po-time" type="time" value={manualTime} onChange={(e) => setManualTime(e.target.value)} title="Kick-off time for fixtures you add by hand" />
-          <button className="po-btn po-btn-ghost" onClick={addManual}>Add fixture</button>
-          <button className="po-btn po-btn-ghost" onClick={() => void loadSample()}>Load 10 sample fixtures</button>
+          <input className="pw-input pw-time" type="time" value={manualTime} onChange={(e) => setManualTime(e.target.value)} />
+          <button className="pw-btn" onClick={addManual}>Add</button>
+          <button className="pw-btn" onClick={() => void loadSample()}>Sample</button>
+          <button className="pw-btn" onClick={() => setSelected([])} disabled={selected.length === 0}>Clear</button>
         </div>
-        <div className="po-chips">
-          {selected.map((p) => (
-            <span key={pairKey(p)} className="po-chip po-chip-static">
-              {p.home} vs {p.away}
-              <button className="po-x" aria-label="Remove" onClick={() => toggleSelected(p)}>✕</button>
-            </span>
-          ))}
-        </div>
-        <div className="po-row">
-          <label className="po-check">Games per slip
-            <input className="po-select po-num" inputMode="numeric" value={slipGames} onChange={(e) => setSlipGames(e.target.value)} />
+
+        {selected.length > 0 && (
+          <div className="pw-chips">
+            {selected.map((p) => (
+              <span key={pairKey(p)} className="pw-chip">
+                {p.home} <em>v</em> {p.away}
+                <button aria-label="Remove" onClick={() => toggleSelected(p)}>✕</button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div className="pw-toolbar pw-toolbar-end">
+          <label className="pw-field">Games per slip
+            <input className="pw-input pw-num" inputMode="numeric" value={slipGames} onChange={(e) => setSlipGames(e.target.value)} />
           </label>
-          <button className="po-btn" onClick={() => void analyze()} disabled={busy || selected.length === 0}>
-            {busy ? "Analysing…" : "Analyse selected matches"}
+          <button className="pw-btn pw-btn-solid" onClick={() => void analyze()} disabled={busy || selected.length === 0}>
+            {busy ? "Analysing…" : "Analyse"}
           </button>
-          {selected.length > 0 && selected.length < (Math.round(Number(slipGames)) || 8) && (
-            <span className="po-muted">Slips need at least {Math.round(Number(slipGames)) || 8} fixtures.</span>
-          )}
+          {selected.length > 0 && selected.length < minGames && <span className="pw-muted">Need {minGames}+ fixtures for slips</span>}
         </div>
       </section>
 
-      {/* 3. Per-match analysis */}
-      {analysis.length > 0 && (
-        <section className="po-card">
-          <h2>3. Match analysis</h2>
-          <p className="po-muted">Tap any market to add it to “My slip” (one per match).</p>
-          {analysis.map((a) => {
-            const live = matchFor(a.home, a.away);
-            return (
-              <div key={`${a.home}-${a.away}`} className="po-fixture">
-                <div className="po-fixture-head">
-                  <strong>{a.home} vs {a.away}</strong>
-                  {live && <span className="po-status">{live.score.home ?? "–"}–{live.score.away ?? "–"} · {statusText(live)}</span>}
-                </div>
-                <ProbBar p={a.probs} />
-                <div className="po-meta">
-                  Best fit: <strong>{a.best_pick.label}</strong> ({pct(a.best_pick.prob)}) · Expected goals{" "}
-                  {a.expected_goals.home}–{a.expected_goals.away} · Expected corners {a.expected_corners.total}
-                </div>
-                <div className="po-meta po-muted">
-                  Form (last 5, points per game): {a.home} {a.form.home.pts}, {a.away} {a.form.away.pts} · Goals per game:{" "}
-                  {a.form.home.gf}/{a.form.home.ga} vs {a.form.away.gf}/{a.form.away.ga} · Corners per game:{" "}
-                  {a.form.home.cor} vs {a.form.away.cor} ·{" "}
-                  {a.h2h.n > 0 ? `Last ${a.h2h.n} meetings: ${a.h2h.goals} goals on average` : "No recent head-to-head"}
-                </div>
-                <div className="po-chips">
-                  {a.markets.slice(0, 8).map((m) => (
-                    <button
-                      key={m.code}
-                      className={`po-chip ${mySlip.some((l) => l.fixture === `${a.home} vs ${a.away}` && l.code === m.code) ? "po-chip-on" : ""}`}
-                      onClick={() => addToSlip(a, m)}
-                    >
-                      {m.label} · {pct(m.prob)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-        </section>
-      )}
-
-      {/* Publish */}
-      {analysis.length > 0 && (
-        <section className="po-card">
-          <h2>Publish to the Home page</h2>
-          <p className="po-muted">
-            Sends each analysed match with its win, draw and away probabilities to your Home page. Real fixtures only:
-            sample fixtures are skipped, and games already published are not duplicated.
-          </p>
-          <div className="po-row">
-            <label className="po-check">
-              <input type="checkbox" checked={publishNow} onChange={(e) => setPublishNow(e.target.checked)} />
-              Publish now (untick to save as drafts)
-            </label>
-            <button className="po-btn" onClick={() => void publish()} disabled={publishing}>
-              {publishing ? "Publishing…" : `Publish ${analysis.length} games`}
-            </button>
-          </div>
-          {notice && <div className="po-notice">{notice}</div>}
-        </section>
-      )}
-
-      {/* 4. AI slips */}
+      {/* 3. Slips */}
       {(slips.length > 0 || slipsNote) && (
-        <section className="po-slips">
-          {slipsNote && <div className="po-error">{slipsNote}</div>}
-          {slips.map((s) => (
-            <div key={s.name} className="po-card">
-              <h2>{s.name}</h2>
-              <p className="po-muted">{s.description}</p>
-              {s.legs.map(renderLeg)}
-              <div className="po-stats po-stats-slip">
-                <div><span>{s.expected_legs} of {s.n_legs}</span>Legs expected to win</div>
-                <div><span>{pct(s.prob_all_but_one)}</span>Chance at most one leg fails</div>
-                <div><span>{pct(s.combined_prob)}</span>Chance every leg wins</div>
-                <div><span>{s.combined_fair_odds}</span>Model odds</div>
-              </div>
-              <p className="po-muted">
-                The model picks its most likely outcome in each game and does not stretch anything to reach a target.
-                Bookmaker prices will differ from the model odds, so enter the real odds in the calculator.
-              </p>
-              <button className="po-btn po-btn-ghost" onClick={() => setMySlip(s.legs)}>Use in calculator</button>
-            </div>
-          ))}
+        <section className="pw-section">
+          {slipsNote && <div className="pw-alert pw-alert-soft">{slipsNote}</div>}
+          <div className="pw-slips">
+            {slips.map((slip) => {
+              const st = slipState(slip.legs);
+              return (
+                <article key={slip.name} className={`pw-slip is-${st}`}>
+                  <div className="pw-slip-head">
+                    <h3>{slip.name}</h3>
+                    <span className="pw-slip-n">{slip.n_legs} games</span>
+                  </div>
+                  <div className="pw-legs">{slip.legs.map((l) => renderLeg(l))}</div>
+                  <div className="pw-tiles">
+                    <Tile value={pct(slip.combined_prob)} label="All legs win" />
+                    <Tile value={slip.combined_fair_odds} label="Model odds" />
+                    <Tile value={pct(slip.prob_all_but_one)} label="Max one fails" />
+                    <Tile value={`${slip.expected_legs}/${slip.n_legs}`} label="Expected wins" />
+                  </div>
+                  <button className="pw-btn pw-btn-solid pw-btn-block" onClick={() => setMySlip(slip.legs)}>Use in calculator</button>
+                </article>
+              );
+            })}
+          </div>
         </section>
       )}
 
-      {/* 5. My slip / odds calculator */}
-      <section className="po-card">
-        <h2>My slip and odds calculator</h2>
-        {mySlip.length === 0 ? (
-          <p className="po-muted">Add markets from the match analysis, or load one of the AI slips.</p>
-        ) : (
-          <>
-            {tally.rows.map(({ leg, book }) => {
-              const edge = book !== null ? leg.prob * book - 1 : null;
+      {/* 4. Match analysis */}
+      {analysis.length > 0 && (
+        <section className="pw-card">
+          <div className="pw-card-head"><h2>Match analysis</h2></div>
+          <div className="pw-analysis">
+            {analysis.map((a) => {
+              const live = matchFor(a.home, a.away);
               return (
-                <div key={legKey(leg)} className="po-leg">
-                  <div>
-                    <div className="po-leg-match">{leg.fixture}</div>
-                    <div className="po-leg-pick">{leg.label} {legBadge(leg)}</div>
-                    <div className="po-muted">
-                      Model {pct(leg.prob)} · fair odds {leg.fair_odds}
-                      {edge !== null && ` · ${edge >= 0 ? "value" : "no value"} (${edge >= 0 ? "+" : ""}${(edge * 100).toFixed(0)}%)`}
-                    </div>
+                <div key={`${a.home}-${a.away}`} className="pw-fixture">
+                  <div className="pw-fixture-head">
+                    <strong>{a.home} <em>vs</em> {a.away}</strong>
+                    {live && hasScore(live) && (
+                      <span className={`pw-status ${isLive(live) ? "is-live" : ""}`}>
+                        {live.score.home}–{live.score.away} · {statusText(live)}
+                      </span>
+                    )}
                   </div>
-                  <div className="po-odds-box">
-                    <input
-                      className="po-select"
-                      inputMode="decimal"
-                      placeholder="Bookmaker odds"
-                      value={odds[legKey(leg)] ?? ""}
-                      onChange={(e) => setOdds((o) => ({ ...o, [legKey(leg)]: e.target.value }))}
-                    />
-                    <button className="po-x" aria-label="Remove leg" onClick={() => setMySlip((s) => s.filter((l) => legKey(l) !== legKey(leg)))}>✕</button>
+                  <ProbBar p={a.probs} />
+                  <div className="pw-tiles">
+                    <Tile value={a.best_pick.label} label={`Best pick · ${pct(a.best_pick.prob)}`} />
+                    <Tile value={`${a.expected_goals.home}–${a.expected_goals.away}`} label="Expected goals" />
+                    <Tile value={a.expected_corners.total} label="Expected corners" />
+                    <Tile value={`${a.form.home.pts} / ${a.form.away.pts}`} label="Form (pts per game)" />
+                  </div>
+                  <div className="pw-markets">
+                    {a.markets.slice(0, 8).map((m) => {
+                      const on = mySlip.some((l) => l.fixture === `${a.home} vs ${a.away}` && l.code === m.code);
+                      return (
+                        <button key={m.code} className={`pw-market ${on ? "is-on" : ""}`} onClick={() => addToSlip(a, m)}>
+                          {m.label}<b>{pct(m.prob)}</b>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               );
             })}
-            <div className="po-stats">
-              <div><span>{pct(tally.prob)}</span>Chance all legs win</div>
-              <div><span>{tally.fair.toFixed(2)}</span>Model fair odds</div>
-              <div><span>{tally.bookOdds !== null ? tally.bookOdds.toFixed(2) : "–"}</span>Bookmaker total odds</div>
-              <div>
-                <span>{tally.bookOdds !== null ? (tally.bookOdds * tally.amount).toFixed(0) : "–"}</span>
-                Return on stake
-              </div>
+          </div>
+        </section>
+      )}
+
+      {/* 5. Publish */}
+      {analysis.length > 0 && (
+        <section className="pw-card pw-publish">
+          <div>
+            <h2>Publish to Home</h2>
+            {notice && <p className="pw-notice">{notice}</p>}
+          </div>
+          <div className="pw-toolbar">
+            <label className="pw-switch">
+              <input type="checkbox" checked={publishNow} onChange={(e) => setPublishNow(e.target.checked)} />
+              <i /> Publish now
+            </label>
+            <button className="pw-btn pw-btn-solid" onClick={() => void publish()} disabled={publishing}>
+              {publishing ? "Publishing…" : `Publish ${analysis.length} games`}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* 6. Calculator */}
+      <section className="pw-card">
+        <div className="pw-card-head"><h2>My slip</h2></div>
+        {mySlip.length === 0 ? (
+          <p className="pw-empty">No legs yet.</p>
+        ) : (
+          <>
+            <div className="pw-legs">
+              {tally.rows.map(({ leg, book }) => {
+                const edge = book !== null ? leg.prob * book - 1 : null;
+                return renderLeg(
+                  leg,
+                  <>
+                    <input
+                      className="pw-input pw-odds"
+                      inputMode="decimal"
+                      placeholder="Odds"
+                      value={odds[legKey(leg)] ?? ""}
+                      onChange={(e) => setOdds((o) => ({ ...o, [legKey(leg)]: e.target.value }))}
+                    />
+                    {edge !== null && (
+                      <span className={`pw-edge ${edge >= 0 ? "is-pos" : "is-neg"}`}>
+                        {edge >= 0 ? "+" : ""}{(edge * 100).toFixed(0)}%
+                      </span>
+                    )}
+                    <button className="pw-x" aria-label="Remove leg" onClick={() => setMySlip((s) => s.filter((l) => legKey(l) !== legKey(leg)))}>✕</button>
+                  </>
+                );
+              })}
             </div>
-            <div className="po-row">
-              <label className="po-check">Stake (KSh)
-                <input className="po-select" inputMode="decimal" value={stake} onChange={(e) => setStake(e.target.value)} />
+            <div className="pw-tiles">
+              <Tile value={pct(tally.prob)} label="All legs win" />
+              <Tile value={tally.fair.toFixed(2)} label="Model odds" />
+              <Tile value={tally.bookOdds !== null ? tally.bookOdds.toFixed(2) : "–"} label="Bookmaker odds" />
+              <Tile value={tally.bookOdds !== null ? (tally.bookOdds * tally.amount).toFixed(0) : "–"} label="Return (KSh)" />
+            </div>
+            <div className="pw-toolbar">
+              <label className="pw-field">Stake (KSh)
+                <input className="pw-input pw-num" inputMode="decimal" value={stake} onChange={(e) => setStake(e.target.value)} />
               </label>
-              <button className="po-btn po-btn-ghost" onClick={() => setMySlip([])}>Clear slip</button>
+              <button className="pw-btn" onClick={() => setMySlip([])}>Clear</button>
             </div>
-            <p className="po-muted">
-              Total odds multiply each leg’s odds. The chance of all legs winning also multiplies, and assumes the matches are independent.
-              Enter the real bookmaker odds to see the return and whether a leg has value.
-            </p>
           </>
         )}
       </section>
 
-      {/* 6. Model report */}
+      {/* 7. Model report */}
       {metrics && (
-        <section className="po-card">
-          <h2>Model report card</h2>
-          <p className="po-muted">
-            Trained on {metrics.matches} matches. Tested on matches from {metrics.test_from} that the model never saw.
-          </p>
-          <div className="po-table-wrap">
-            <table className="po-table">
+        <section className="pw-card">
+          <div className="pw-card-head">
+            <h2>Model report</h2>
+            <span className="pw-muted">{metrics.matches} matches · tested from {metrics.test_from}</span>
+          </div>
+          <div className="pw-table-wrap">
+            <table className="pw-table">
               <thead>
-                <tr><th>Market</th><th>Accuracy</th><th>Simple guess</th><th>Log loss</th><th>Baseline</th><th>Best confidence tier</th></tr>
+                <tr><th>Market</th><th>Accuracy</th><th>Baseline</th><th>Log loss</th><th>Baseline</th><th>Top confidence tier</th></tr>
               </thead>
               <tbody>
                 {Object.entries(metrics.markets).map(([key, r]) => {
@@ -647,43 +710,41 @@ export default function PitchOracle() {
                       <td>{r.label}</td>
                       <td>{pct(r.accuracy)}</td>
                       <td>{pct(r.baseline_accuracy)}</td>
-                      <td className={r.log_loss < r.baseline_log_loss ? "po-good" : "po-bad"}>{r.log_loss.toFixed(3)}</td>
+                      <td className={r.log_loss < r.baseline_log_loss ? "is-pos" : "is-neg"}>{r.log_loss.toFixed(3)}</td>
                       <td>{r.baseline_log_loss.toFixed(3)}</td>
-                      <td>{top ? `${pct(top.hit_rate)} when ≥ ${pct(top.threshold)} sure (${top.matches} games)` : "–"}</td>
+                      <td>{top ? `${pct(top.hit_rate)} at ≥${pct(top.threshold)} (${top.matches})` : "–"}</td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
           </div>
-          <p className="po-muted">
-            A market is only worth trusting where its log loss is lower than the baseline (shown green). Markets that fail
-            this test are left out of the slips.
-          </p>
         </section>
       )}
 
-      {/* 7. Dataset */}
-      <section className="po-card">
+      {/* 8. Dataset */}
+      <section className="pw-card">
         <details onToggle={(e) => setDsOpen((e.currentTarget as HTMLDetailsElement).open)}>
-          <summary className="po-summary">Dataset used for training</summary>
-          {dsSummary && !dsSummary.available && <p className="po-muted">No dataset yet. Run python train.py first.</p>}
+          <summary className="pw-summary">Training dataset</summary>
+          {dsSummary && !dsSummary.available && <p className="pw-empty">No dataset yet.</p>}
           {dsSummary?.available && (
             <>
-              <p className="po-muted">
-                {dsSummary.matches} matches from {dsSummary.from} to {dsSummary.to} · {dsSummary.with_corners} with corner data ·
-                {" "}{dsSummary.files.length} CSV files saved in Model/data
-              </p>
-              <div className="po-row">
-                <select className="po-select" value={dsLeague} onChange={(e) => setDsLeague(e.target.value)}>
+              <div className="pw-tiles">
+                <Tile value={dsSummary.matches ?? 0} label="Matches" />
+                <Tile value={`${dsSummary.from} → ${dsSummary.to}`} label="Range" />
+                <Tile value={dsSummary.with_corners ?? 0} label="With corners" />
+                <Tile value={dsSummary.files.length} label="CSV files" />
+              </div>
+              <div className="pw-toolbar">
+                <select className="pw-input" value={dsLeague} onChange={(e) => setDsLeague(e.target.value)}>
                   <option value="">All leagues</option>
                   {dsSummary.leagues?.map((l) => (
                     <option key={l.league} value={l.league}>{l.league} ({l.matches})</option>
                   ))}
                 </select>
               </div>
-              <div className="po-table-wrap">
-                <table className="po-table">
+              <div className="pw-table-wrap">
+                <table className="pw-table">
                   <thead>
                     <tr><th>Date</th><th>League</th><th>Home</th><th>Score</th><th>Away</th><th>Corners</th><th>Shots on target</th></tr>
                   </thead>

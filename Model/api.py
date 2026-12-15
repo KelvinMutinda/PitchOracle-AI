@@ -267,11 +267,12 @@ def trusted(code: str) -> bool:
     return bool(r) and r["log_loss"] < r["baseline_log_loss"]
 
 
-def pick_for(pred: dict, style: str):
-    """The model's pick for one game, using only trusted markets.
+def pick_for(pred: dict, style: str, exclude: frozenset = frozenset()):
+    """The model's pick for one game, using only trusted markets and skipping any code in `exclude`.
     style 'best': its most likely outcome in any market; 'result': a win or a double chance;
-    'goals': goals or corners. A straight win is picked outright when its chance is 85% or more."""
-    ms = [m for m in pred["markets"] if trusted(m["code"])]
+    'goals': goals or corners. A straight win is picked outright when its chance is 85% or more.
+    If a style has nothing for this game it falls back to the 'best' pool, so every slip can reach n games."""
+    ms = [m for m in pred["markets"] if trusted(m["code"]) and m["code"] not in exclude]
     wins = [m for m in ms if m["code"] in ("H", "A")]
     if style in ("best", "result") and wins:
         best_win = max(wins, key=lambda m: m["prob"])
@@ -283,43 +284,51 @@ def pick_for(pred: dict, style: str):
         pool = [m for m in ms if m["market"] in ("Goals", "Corners")]
     else:
         pool = [m for m in ms if m["code"] not in ("H", "A")]
+    if not pool:
+        pool = [m for m in ms if m["code"] not in ("H", "A")]
     return max(pool, key=lambda m: m["prob"]) if pool else None
 
 
 def build_slips(preds: list, n: int = 8):
-    """Three slips of n games each. Every leg is the model's own most likely pick for that game and the
-    games are the n it is most sure about. Nothing is bent to hit a target total."""
+    """Three slips of exactly n games each. Every leg is the model's own most likely trusted pick for that
+    game and each slip keeps the n games the model is most sure about. A slip that would repeat an earlier
+    one is rebuilt with each game's next-best pick."""
     n = max(3, n)
     if len(preds) < n:
         return [], f"Select at least {n} fixtures to build {n}-game slips."
     styles = [
-        ("Slip A: Best picks", f"The model's most likely outcome in the {n} games it is most sure about, any market.", "best"),
-        ("Slip B: Match results", f"Outright wins (only when the win is 85% likely or more) and double chances, in the {n} surest games.", "result"),
-        ("Slip C: Goals and corners", f"The most likely goals or corners pick in the {n} games where the model is most sure.", "goals"),
+        ("Slip A: Best picks", "", "best"),
+        ("Slip B: Match results", "", "result"),
+        ("Slip C: Goals and corners", "", "goals"),
     ]
     slips, seen = [], []
     for name, description, style in styles:
-        picks = [(i, m) for i, p in enumerate(preds) if (m := pick_for(p, style)) is not None]
-        picks.sort(key=lambda t: t[1]["prob"], reverse=True)
-        picks = picks[:n]
-        if len(picks) < n:
-            continue
-        key = frozenset((i, m["code"]) for i, m in picks)
-        if key in seen:
-            continue                                          # identical to an earlier slip: do not repeat it
-        seen.append(key)
-        slip = make_slip(name, description, preds, picks)
-        probs = [l["prob"] for l in slip["legs"]]
-        slip["n_legs"] = n
-        slip["expected_legs"] = round(sum(probs), 1)
-        slip["prob_all_but_one"] = at_least(probs, n - 1)
-        slips.append(slip)
+        excluded: dict = {}
+        for _ in range(4):
+            picks = [(i, m) for i, p in enumerate(preds)
+                     if (m := pick_for(p, style, frozenset(excluded.get(i, ())))) is not None]
+            picks.sort(key=lambda t: t[1]["prob"], reverse=True)
+            picks = picks[:n]
+            if len(picks) < n:
+                break
+            key = frozenset((i, m["code"]) for i, m in picks)
+            if key not in seen:
+                seen.append(key)
+                slip = make_slip(name, description, preds, picks)
+                probs = [l["prob"] for l in slip["legs"]]
+                slip["n_legs"] = n
+                slip["expected_legs"] = round(sum(probs), 1)
+                slip["prob_all_but_one"] = at_least(probs, n - 1)
+                slips.append(slip)
+                break
+            for i, m in picks:                                # identical to an earlier slip: use next-best picks
+                excluded.setdefault(i, set()).add(m["code"])
     notes = []
     if len(slips) < 3:
-        notes.append("Some slips would have matched an earlier slip exactly or had too few reliable picks, so they are not shown.")
+        notes.append("Not enough reliable picks to build all three slips.")
     left_out = [r["label"] for r in METRICS["markets"].values() if r["log_loss"] >= r["baseline_log_loss"]]
     if left_out:
-        notes.append("Left out because the model has not beaten a simple guess on them in testing: " + ", ".join(left_out) + ".")
+        notes.append("Not used (no better than a simple guess in testing): " + ", ".join(left_out) + ".")
     return slips, " ".join(notes) or None
 
 
